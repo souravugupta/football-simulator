@@ -32,6 +32,11 @@ float RadToDeg(float radians) {
     return radians * FS_RAD_TO_DEG;
 }
 
+float SmoothStepF(float t) {
+    const float x = ClampF(t, 0.0f, 1.0f);
+    return x * x * (3.0f - 2.0f * x);
+}
+
 float SmoothDampF(float current, float target, float* velocity, float smooth_time, float dt) {
     /* Critically damped spring-damper; the exponential approximation below is stable
        for any dt and converges on the target without overshoot. */
@@ -106,6 +111,16 @@ HMM_Quat QuatFromToRotation(HMM_Vec3 from, HMM_Vec3 to) {
     /* general case: q = normalize((cross(f,t), 1 + dot(f,t))) */
     const HMM_Vec3 c = HMM_Cross(f, t);
     return HMM_NormQ(HMM_Q(c.X, c.Y, c.Z, 1.0f + d));
+}
+
+HMM_Quat QuatFromAxisAngle(HMM_Vec3 axis, float angle) {
+    const HMM_Vec3 n = SafeNormV3(axis);
+    if (HMM_LenSqrV3(n) < 1e-8f) {
+        return HMM_Q(0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    /* delegate to HandmadeMath: its right-handed convention matches
+       HMM_Rotate_RH and HMM_QToM4, which is what the renderer relies on */
+    return HMM_QFromAxisAngle_RH(n, angle);
 }
 
 /* builds a unit quaternion from an orthonormal basis supplied as basis columns */

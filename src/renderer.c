@@ -1,6 +1,9 @@
 #include "renderer.h"
 #include "math_ext.h"
 #include "log.h"
+/* FS_BALL_RADIUS comes from the physics module: one source of truth for the
+   ball size shared by the simulation and the mesh */
+#include "physics_ball.h"
 
 #include "sokol_app.h"
 #include "sokol_gfx.h"
@@ -32,7 +35,7 @@ static const char* FS_MSL_MAIN =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "\n"
-    "struct vs_params_t { float4x4 view_proj; };\n"
+    "struct vs_params_t { float4x4 view_proj; float4x4 model; };\n"
     "\n"
     "struct fs_params_t {\n"
     "    float4x4 light_view_proj;\n"
@@ -54,15 +57,18 @@ static const char* FS_MSL_MAIN =
     "    float3 world_pos;\n"
     "    float3 normal;\n"
     "    float4 color;\n"
+    "    float2 uv;\n"
     "};\n"
     "\n"
     "vertex vs_out_t vs_main(vs_in_t in [[stage_in]],\n"
     "                        constant vs_params_t& vs_params [[buffer(0)]]) {\n"
     "    vs_out_t out;\n"
-    "    out.position = vs_params.view_proj * float4(in.position, 1.0);\n"
-    "    out.world_pos = in.position;\n"
-    "    out.normal = in.normal.xyz;\n"
+    "    float4 world = vs_params.model * float4(in.position, 1.0);\n"
+    "    out.position = vs_params.view_proj * world;\n"
+    "    out.world_pos = world.xyz;\n"
+    "    out.normal = (vs_params.model * float4(in.normal.xyz, 0.0)).xyz;\n"
     "    out.color = in.color;\n"
+    "    out.uv = in.uv;\n"
     "    return out;\n"
     "}\n"
     "\n"
@@ -95,11 +101,20 @@ static const char* FS_MSL_MAIN =
     "        visibility = sum / 9.0;\n"
     "    }\n"
     "\n"
+    "    // material.x: 0 = flat colour (markings/goals), 1 = turf, 2 = ball panels\n"
     "    float3 albedo = in.color.rgb;\n"
-    "    if (fs_params.material.x > 0.5) {\n"
+    "    if (fs_params.material.x < 0.5) {\n"
+    "        albedo = in.color.rgb;\n"
+    "    } else if (fs_params.material.x < 1.5) {\n"
     "        // procedural mowing stripes: 5 m bands derived from the world-space X\n"
     "        float band = floor(in.world_pos.x / 5.0);\n"
     "        albedo *= (fmod(fabs(band), 2.0) < 0.5) ? 1.0 : 0.90;\n"
+    "    } else {\n"
+    "        // paneled ball: a procedural black/white truncated-icosahedron stand-in\n"
+    "        float2 panels = in.uv * float2(9.0, 5.0);\n"
+    "        bool panel_x = fract(panels.x) > 0.5;\n"
+    "        bool panel_y = fract(panels.y) > 0.5;\n"
+    "        albedo = (panel_x != panel_y) ? float3(0.07) : float3(0.94);\n"
     "    }\n"
     "\n"
     "    float3 ambient = albedo * float3(0.34, 0.37, 0.42);\n"
@@ -111,7 +126,7 @@ static const char* FS_MSL_SHADOW =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "\n"
-    "struct vs_params_t { float4x4 view_proj; };\n"
+    "struct vs_params_t { float4x4 view_proj; float4x4 model; };\n"
     "\n"
     "struct vs_in_t {\n"
     "    float3 position [[attribute(0)]];\n"
@@ -125,7 +140,7 @@ static const char* FS_MSL_SHADOW =
     "vertex shadow_out_t vs_shadow(vs_in_t in [[stage_in]],\n"
     "                              constant vs_params_t& vs_params [[buffer(0)]]) {\n"
     "    shadow_out_t out;\n"
-    "    out.position = vs_params.view_proj * float4(in.position, 1.0);\n"
+    "    out.position = vs_params.view_proj * vs_params.model * float4(in.position, 1.0);\n"
     "    return out;\n"
     "}\n"
     "\n"
@@ -136,7 +151,7 @@ static const char* FS_MSL_LINE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "\n"
-    "struct vs_params_t { float4x4 view_proj; };\n"
+    "struct vs_params_t { float4x4 view_proj; float4x4 model; };\n"
     "\n"
     "struct vs_in_t {\n"
     "    float3 position [[attribute(0)]];\n"
@@ -168,6 +183,7 @@ static const char* FS_MSL_LINE =
 
 typedef struct fs_vs_params_t {
     HMM_Mat4 view_proj;
+    HMM_Mat4 model;             /* per-draw object transform (identity for the pitch) */
 } fs_vs_params_t;
 
 typedef struct fs_fs_params_t {
@@ -183,7 +199,7 @@ typedef struct fs_line_vertex_t {
     uint8_t color[4];
 } fs_line_vertex_t;
 
-_Static_assert(sizeof(fs_vs_params_t) == 64, "vs_params must be a single float4x4");
+_Static_assert(sizeof(fs_vs_params_t) == 128, "vs_params must be two float4x4 matrices");
 _Static_assert(sizeof(fs_fs_params_t) == 128, "fs_params must be 64 + 4*16 bytes");
 _Static_assert(sizeof(fs_line_vertex_t) == 16, "debug line vertex must be 16 bytes");
 
@@ -220,6 +236,7 @@ static struct {
     sg_buffer line_vbuf;
     fs_mesh_t turf;
     fs_mesh_t props;
+    fs_mesh_t ball;
     sg_pixel_format color_format;
     sg_pixel_format depth_format;
     int sample_count;
@@ -435,6 +452,22 @@ static fs_mesh_t fs_build_markings_and_goals(void) {
     return fs_create_mesh(&st, "mesh-pitch-props");
 }
 
+/* The ball is its own mesh so it can be drawn with a per-frame model matrix.
+   Its black/white panels come from the procedural shader mode, not a texture. */
+static fs_mesh_t fs_build_ball(void) {
+    sshape_state_t st = fs_begin_shape();
+    sshape_build_sphere(&st, &(sshape_sphere_t){
+        .radius = FS_BALL_RADIUS,
+        .slices = 20,
+        .stacks = 12,
+        .color = FS_COLOR_WHITE,
+        .merge = true,
+        .transform = SshapeMat4FromHMM(HMM_Translate(HMM_V3(0.0f, 0.0f, 0.0f))),
+    });
+    assert(st.valid);
+    return fs_create_mesh(&st, "mesh-ball");
+}
+
 
 /* ================================================================================
    GPU resource creation
@@ -549,6 +582,7 @@ void renderer_init(void) {
 
     g_r.turf = fs_build_turf();
     g_r.props = fs_build_markings_and_goals();
+    g_r.ball = fs_build_ball();
 
     /* shadow map: a single-sample depth image plus its attachment- and texture
        views (this sokol revision binds *views*, not images) */
@@ -701,18 +735,56 @@ void renderer_debug_axes(HMM_Vec3 origin, float size) {
     renderer_debug_line(origin, HMM_AddV3(origin, HMM_V3(0.0f, 0.0f, size)), HMM_V4(0.35f, 0.6f, 1.0f, 1.0f));
 }
 
+void renderer_debug_vector(HMM_Vec3 origin, HMM_Vec3 vec, float scale,
+                           float max_length, HMM_Vec4 color) {
+    float length = HMM_LenV3(vec) * scale;
+    if (length < 1e-4f) {
+        return;
+    }
+    if (length > max_length) {
+        length = max_length;
+    }
+    const HMM_Vec3 dir = SafeNormV3(vec);
+    renderer_debug_line(origin, HMM_AddV3(origin, HMM_MulV3F(dir, length)), color);
+}
+
+void renderer_debug_polyline(const HMM_Vec3* points, int count, HMM_Vec4 color) {
+    if ((points == NULL) || (count < 2)) {
+        return;
+    }
+    for (int i = 1; i < count; i++) {
+        renderer_debug_line(points[i - 1], points[i], color);
+    }
+}
+
+void renderer_debug_marker(HMM_Vec3 pos, float size, HMM_Vec4 color) {
+    renderer_debug_line(HMM_SubV3(pos, HMM_V3(size, 0.0f, 0.0f)),
+                        HMM_AddV3(pos, HMM_V3(size, 0.0f, 0.0f)), color);
+    renderer_debug_line(HMM_SubV3(pos, HMM_V3(0.0f, 0.0f, size)),
+                        HMM_AddV3(pos, HMM_V3(0.0f, 0.0f, size)), color);
+}
+
 int renderer_debug_vertex_count(void) {
     return g_debug_num_verts;
 }
 
-void renderer_draw(const HMM_Mat4* view_proj, HMM_Vec3 cam_pos, bool debug_overlay) {
+void renderer_draw(const fs_frame_desc_t* frame) {
     /* the queued debug lines are consumed exactly once, whether they end up
        being drawn or not */
     const int num_line_verts = g_debug_num_verts;
     g_debug_num_verts = 0;
 
-    if (!g_r.valid || (view_proj == NULL)) {
+    if (!g_r.valid || (frame == NULL)) {
         return;
+    }
+
+    /* the pitch and its props are authored in world space, so their model
+       matrix is the identity; only the ball moves */
+    const HMM_Mat4 identity = HMM_Translate(HMM_V3(0.0f, 0.0f, 0.0f));
+    HMM_Mat4 ball_model = identity;
+    if (frame->ball.visible) {
+        ball_model = HMM_MulM4(HMM_Translate(frame->ball.pos),
+                               HMM_QToM4(frame->ball.orientation));
     }
 
     /* transient buffer writes must happen outside of a render pass */
@@ -727,7 +799,7 @@ void renderer_draw(const HMM_Mat4* view_proj, HMM_Vec3 cam_pos, bool debug_overl
     }
 
     /* ---------------- pass 1: directional shadow map (depth only) --------------- */
-    const fs_vs_params_t shadow_params = { .view_proj = g_light_view_proj };
+    fs_vs_params_t shadow_params = { .view_proj = g_light_view_proj, .model = identity };
     sg_begin_pass(&(sg_pass){
         .action = {
             .depth = {
@@ -745,15 +817,22 @@ void renderer_draw(const HMM_Mat4* view_proj, HMM_Vec3 cam_pos, bool debug_overl
     sg_apply_uniforms(0, &(sg_range){ &shadow_params, sizeof(shadow_params) });
     fs_draw_mesh(&g_r.turf);
     fs_draw_mesh(&g_r.props);
+    if (frame->ball.visible) {
+        /* the ball casts a shadow as well: that is the main cue for reading
+           how high the ball actually is */
+        shadow_params.model = ball_model;
+        sg_apply_uniforms(0, &(sg_range){ &shadow_params, sizeof(shadow_params) });
+        fs_draw_mesh(&g_r.ball);
+    }
     sg_end_pass();
 
     /* ---------------- pass 2: broadcast view of the pitch ---------------------- */
-    const fs_vs_params_t vs_params = { .view_proj = *view_proj };
+    fs_vs_params_t vs_params = { .view_proj = frame->view_proj, .model = identity };
     fs_fs_params_t fs_params = {
         .light_view_proj = g_light_view_proj,
         .light_dir = HMM_V4(g_light_dir.X, g_light_dir.Y, g_light_dir.Z, 0.0f),
         .light_color = g_light_color,
-        .cam_pos = HMM_V4(cam_pos.X, cam_pos.Y, cam_pos.Z, 1.0f),
+        .cam_pos = HMM_V4(frame->cam_pos.X, frame->cam_pos.Y, frame->cam_pos.Z, 1.0f),
         .material = HMM_V4(1.0f, 0.0f, 0.0f, 0.0f),
     };
     sg_begin_pass(&(sg_pass){
@@ -796,8 +875,23 @@ void renderer_draw(const HMM_Mat4* view_proj, HMM_Vec3 cam_pos, bool debug_overl
     sg_apply_uniforms(1, &(sg_range){ &fs_params, sizeof(fs_params) });
     sg_draw(g_r.props.base_element, g_r.props.num_elements, 1);
 
+    /* ball: procedural black/white panels (material.x = 2) */
+    if (frame->ball.visible) {
+        vs_params.model = ball_model;
+        fs_params.material = HMM_V4(2.0f, 0.0f, 0.0f, 0.0f);
+        sg_apply_bindings(&(sg_bindings){
+            .vertex_buffers[0] = g_r.ball.vbuf,
+            .index_buffer = g_r.ball.ibuf,
+            .views[0] = g_r.shadow_tex,
+            .samplers[0] = g_r.shadow_smp,
+        });
+        sg_apply_uniforms(0, &(sg_range){ &vs_params, sizeof(vs_params) });
+        sg_apply_uniforms(1, &(sg_range){ &fs_params, sizeof(fs_params) });
+        sg_draw(g_r.ball.base_element, g_r.ball.num_elements, 1);
+    }
+
     /* debug overlay */
-    if (debug_overlay && num_line_verts > 0) {
+    if (frame->debug_overlay && (num_line_verts > 0)) {
         sg_apply_pipeline(g_r.pip_line);
         sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = g_r.line_vbuf });
         sg_apply_uniforms(0, &(sg_range){ &vs_params, sizeof(vs_params) });

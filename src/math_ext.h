@@ -32,6 +32,9 @@ float LerpF(float a, float b, float t);
 float DegToRad(float degrees);
 float RadToDeg(float radians);
 
+/* smooth 0..1 Hermite ramp; the input is clamped to [0,1] */
+float SmoothStepF(float t);
+
 /*
     Critically damped spring-damper (Unity-style SmoothDamp). `velocity` is an
     in/out accumulator that must be zero-initialized when motion starts.
@@ -67,6 +70,9 @@ HMM_Quat QuatFromToRotation(HMM_Vec3 from, HMM_Vec3 to);
     +Z is "forward": the resulting quaternion maps local +Z onto `forward`.
 */
 HMM_Quat QuatLookRotation(HMM_Vec3 forward, HMM_Vec3 up);
+
+/* Unit quaternion for a rotation of `angle` radians about `axis`. */
+HMM_Quat QuatFromAxisAngle(HMM_Vec3 axis, float angle);
 
 /* interop helpers -------------------------------------------------------------- */
 

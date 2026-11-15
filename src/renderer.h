@@ -35,21 +35,46 @@
 #define FS_SKY_G 0.52f
 #define FS_SKY_B 0.72f
 
+/* the ball that should be drawn this frame */
+typedef struct fs_ball_render_t {
+    HMM_Vec3 pos;
+    HMM_Quat orientation;
+    bool     visible;
+} fs_ball_render_t;
+
+/*
+    Everything the renderer needs to draw one frame. Bundling it keeps the
+    signature stable as later milestones add actors (the M3 Y-Bot).
+*/
+typedef struct fs_frame_desc_t {
+    HMM_Mat4 view_proj;         /* broadcast camera */
+    HMM_Vec3 cam_pos;
+    bool     debug_overlay;
+    fs_ball_render_t ball;
+} fs_frame_desc_t;
+
 void renderer_init(void);
 void renderer_shutdown(void);
 
 /*
-    Renders one frame: shadow pass, then the swapchain pass with the pitch,
-    markings, goals and the pending debug lines.
-
-    `view_proj` and `cam_pos` describe the broadcast camera. Debug lines queued
-    with renderer_debug_line() before this call are uploaded, drawn when
-    `debug_overlay` is true, and cleared at the end of the frame regardless.
+    Renders one frame: shadow pass (pitch + goals + ball), then the swapchain
+    pass. Debug primitives queued with renderer_debug_*() before this call are
+    uploaded, drawn when `debug_overlay` is true, and cleared either way.
 */
-void renderer_draw(const HMM_Mat4* view_proj, HMM_Vec3 cam_pos, bool debug_overlay);
+void renderer_draw(const fs_frame_desc_t* frame);
 
 /* queue a world-space debug line (consumed by the next renderer_draw call) */
 void renderer_debug_line(HMM_Vec3 a, HMM_Vec3 b, HMM_Vec4 color);
+
+/* queue vector `vec * scale`, capped at `max_length` (physics visualisation) */
+void renderer_debug_vector(HMM_Vec3 origin, HMM_Vec3 vec, float scale,
+                           float max_length, HMM_Vec4 color);
+
+/* queue a connected polyline (e.g. a predicted ball trajectory) */
+void renderer_debug_polyline(const HMM_Vec3* points, int count, HMM_Vec4 color);
+
+/* queue a small cross marker centred on `pos` */
+void renderer_debug_marker(HMM_Vec3 pos, float size, HMM_Vec4 color);
 
 /* queue a 3-axis gizmo (useful for origin/aim/target visualisation) */
 void renderer_debug_axes(HMM_Vec3 origin, float size);

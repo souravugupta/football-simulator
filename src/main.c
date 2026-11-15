@@ -28,6 +28,7 @@
 
 #include "log.h"
 #include "math_ext.h"
+#include "physics_ball.h"
 #include "renderer.h"
 
 #define FS_FIXED_DT      (1.0f / 120.0f)    /* simulation substep (AGENTS.md 5.A) */
@@ -63,6 +64,13 @@ typedef struct fs_app_t {
     uint64_t last_time;
     float accumulator;
     int64_t sim_steps;
+
+    /* Milestone 2: the ball plus the debug launcher state */
+    fs_ball_t ball;
+    fs_ball_params_t ball_params;
+    int preset_index;
+    float speed_scale;
+    float spin_scale;
 } fs_app_t;
 
 static fs_app_t g_app;
@@ -123,11 +131,96 @@ static bool fs_key(const sapp_keycode key) {
 }
 
 /* -------------------------------------------------------------------------------
+   Milestone 2: ball debug launcher
+
+   Incoming balls are fired from 30 m out towards the centre spot so the flight,
+   the bounce and the spin behaviour all read clearly from the broadcast camera.
+   The presets live in src/physics_ball.c and are shared with the headless self
+   test, so what you fire here is exactly what gets verified by --selftest.
+   ------------------------------------------------------------------------------- */
+
+#define FS_LAUNCH_DISTANCE 30.0f
+
+static HMM_Vec3 app_launch_origin(void) {
+    return HMM_V3(-FS_LAUNCH_DISTANCE, FS_BALL_RADIUS + 0.05f, 0.0f);
+}
+
+static HMM_Vec3 app_launch_target(void) {
+    return HMM_V3(0.0f, FS_BALL_RADIUS, 0.0f);
+}
+
+static void app_select_preset(int index) {
+    if ((index < 0) || (index >= FS_BALL_PRESET_COUNT)) {
+        return;
+    }
+    g_app.preset_index = index;
+    printf("[ball] preset %d/%d: %s\n", index + 1, FS_BALL_PRESET_COUNT,
+           FS_BALL_PRESETS[index].name);
+    fflush(stdout);
+}
+
+static void app_fire_launcher(void) {
+    const fs_ball_preset_t* preset = &FS_BALL_PRESETS[g_app.preset_index];
+    physics_ball_reset(&g_app.ball, app_launch_origin());
+    physics_ball_launch_preset(&g_app.ball, preset, app_launch_origin(), app_launch_target(),
+                               g_app.speed_scale, g_app.spin_scale);
+    printf("[ball] fired '%s': %.1f m/s, %.0f deg, topspin %.0f rad/s, sidespin %.0f rad/s"
+           " [power x%.2f spin x%.2f]\n",
+           preset->name,
+           preset->speed * g_app.speed_scale,
+           RadToDeg(preset->elevation),
+           preset->spin_top * g_app.spin_scale,
+           preset->spin_side * g_app.spin_scale,
+           g_app.speed_scale,
+           g_app.spin_scale);
+    fflush(stdout);
+}
+
+static void app_reset_ball(void) {
+    physics_ball_reset(&g_app.ball, HMM_V3(0.0f, FS_BALL_RADIUS, 0.0f));
+    printf("[ball] reset to the centre spot\n");
+    fflush(stdout);
+}
+
+/*
+    Ball debug visualisation (AGENTS.md section 7): velocity vector, angular
+    velocity vector and a predicted trajectory arc computed by stepping a
+    throw-away copy of the ball state, plus a marker on the predicted landing
+    point.
+*/
+static void app_queue_ball_debug(const fs_ball_t* ball, const fs_ball_params_t* params) {
+    renderer_debug_vector(ball->pos, ball->vel, 0.35f, 12.0f, HMM_V4(0.30f, 1.00f, 0.35f, 1.0f));
+    renderer_debug_vector(ball->pos, ball->omega, 0.03f, 6.0f, HMM_V4(1.00f, 0.35f, 1.00f, 1.0f));
+    renderer_debug_marker(ball->pos, 0.25f, HMM_V4(1.00f, 1.00f, 1.00f, 1.0f));
+
+    if (ball->at_rest) {
+        return;
+    }
+    fs_ball_t predicted = *ball;
+    HMM_Vec3 points[48];
+    int count = 0;
+    /* 5 fixed steps per sample -> 24 Hz samples across a 2.0 s window */
+    for (int i = 0; i < 48; i++) {
+        for (int k = 0; k < 5; k++) {
+            physics_ball_step(&predicted, params, FS_FIXED_DT);
+        }
+        points[count++] = predicted.pos;
+    }
+    const HMM_Vec4 arc = HMM_V4(1.0f, 0.90f, 0.20f, 1.0f);
+    renderer_debug_polyline(points, count, arc);
+    renderer_debug_marker(points[count - 1], 0.5f, arc);
+}
+
+/* -------------------------------------------------------------------------------
    fixed-timestep simulation update (always called with FS_FIXED_DT)
    ------------------------------------------------------------------------------- */
 
 static void app_update(float dt) {
     fs_camera_t* cam = &g_app.cam;
+
+    /* --- Milestone 2: ball physics on the fixed 120 Hz substep --- */
+    physics_ball_step(&g_app.ball, &g_app.ball_params, dt);
+
     const float pan_speed = 18.0f * dt;
 
     /* pan the framing point: W/S along the shooting axis, A/D across it */
@@ -189,10 +282,17 @@ static void app_update(float dt) {
 
     g_app.sim_steps++;
     if (g_app.debug_overlay && ((g_app.sim_steps % 240) == 0)) {
+        const fs_ball_t* ball = &g_app.ball;
         printf("[cam] focus(%.1f %.1f %.1f) eye(%.1f %.1f %.1f) yaw %.1f deg pitch %.1f deg dist %.1f m\n",
                cam->focus.X, cam->focus.Y, cam->focus.Z,
                cam->eye.X, cam->eye.Y, cam->eye.Z,
                RadToDeg(cam->yaw), RadToDeg(cam->pitch), cam->distance);
+        printf("[ball] pos(%.2f %.2f %.2f) vel(%.2f %.2f %.2f) |v|=%.2f omega(%.1f %.1f %.1f) |w|=%.1f bounces=%d%s\n",
+               ball->pos.X, ball->pos.Y, ball->pos.Z,
+               ball->vel.X, ball->vel.Y, ball->vel.Z, HMM_LenV3(ball->vel),
+               ball->omega.X, ball->omega.Y, ball->omega.Z, HMM_LenV3(ball->omega),
+               ball->bounce_count, ball->at_rest ? " (at rest)" : "");
+        fflush(stdout);
     }
 }
 
@@ -241,10 +341,19 @@ static void app_init(void) {
     g_app.last_time = stm_now();
     g_app.accumulator = 0.0f;
 
-    printf("[app] Football Simulator -- Milestone 1 (Metal renderer + procedural pitch)\n");
-    printf("[app] fixed timestep: %.1f Hz | move camera: WASD/arrows | orbit: Q/E | zoom: Z/X | tilt: C/V\n",
+    /* Milestone 2: ball at rest on the centre spot, driven shot preselected */
+    g_app.ball_params = physics_ball_default_params();
+    physics_ball_reset(&g_app.ball, HMM_V3(0.0f, FS_BALL_RADIUS, 0.0f));
+    g_app.preset_index = 1;
+    g_app.speed_scale = 1.0f;
+    g_app.spin_scale = 1.0f;
+
+    printf("[app] Football Simulator -- Milestone 2 (ball physics: drag, Magnus spin, bounce, roll)\n");
+    printf("[app] fixed timestep: %.1f Hz | camera: WASD/arrows, Q/E orbit, Z/X zoom, C/V tilt\n",
            1.0f / FS_FIXED_DT);
-    printf("[app] R: recentre on the centre spot | SPACE: auto-orbit | TAB: debug overlay | ESC: quit\n");
+    printf("[app] R: recentre | SPACE: auto-orbit | TAB: debug overlay | ESC: quit\n");
+    printf("[app] launcher: 1-6 preset, ENTER fire at the centre spot, [ ] spin, - = power, B reset ball\n");
+    printf("[app] current preset: %s\n", FS_BALL_PRESETS[g_app.preset_index].name);
     /* stdout is block-buffered when redirected; flush so a crash can't swallow
        the startup diagnostics */
     fflush(stdout);
@@ -282,9 +391,19 @@ static void app_frame(void) {
 
     if (g_app.debug_overlay) {
         app_queue_debug_overlay(cam);
+        app_queue_ball_debug(&g_app.ball, &g_app.ball_params);
     }
 
-    renderer_draw(&view_proj, cam->eye, g_app.debug_overlay);
+    renderer_draw(&(fs_frame_desc_t){
+        .view_proj = view_proj,
+        .cam_pos = cam->eye,
+        .debug_overlay = g_app.debug_overlay,
+        .ball = {
+            .pos = g_app.ball.pos,
+            .orientation = g_app.ball.orientation,
+            .visible = true,
+        },
+    });
 }
 
 static void app_cleanup(void) {
@@ -315,6 +434,51 @@ static void app_event(const sapp_event* ev) {
                     g_app.auto_orbit = !g_app.auto_orbit;
                     printf("[app] camera auto-orbit %s\n", g_app.auto_orbit ? "on" : "off");
                     break;
+                /* Milestone 2 ball debug launcher */
+                case SAPP_KEYCODE_1:
+                    app_select_preset(0);
+                    break;
+                case SAPP_KEYCODE_2:
+                    app_select_preset(1);
+                    break;
+                case SAPP_KEYCODE_3:
+                    app_select_preset(2);
+                    break;
+                case SAPP_KEYCODE_4:
+                    app_select_preset(3);
+                    break;
+                case SAPP_KEYCODE_5:
+                    app_select_preset(4);
+                    break;
+                case SAPP_KEYCODE_6:
+                    app_select_preset(5);
+                    break;
+                case SAPP_KEYCODE_ENTER:
+                    app_fire_launcher();
+                    break;
+                case SAPP_KEYCODE_B:
+                    app_reset_ball();
+                    break;
+                case SAPP_KEYCODE_LEFT_BRACKET:
+                    g_app.spin_scale = ClampF(g_app.spin_scale - 0.25f, 0.0f, 3.0f);
+                    printf("[ball] spin scale x%.2f\n", g_app.spin_scale);
+                    fflush(stdout);
+                    break;
+                case SAPP_KEYCODE_RIGHT_BRACKET:
+                    g_app.spin_scale = ClampF(g_app.spin_scale + 0.25f, 0.0f, 3.0f);
+                    printf("[ball] spin scale x%.2f\n", g_app.spin_scale);
+                    fflush(stdout);
+                    break;
+                case SAPP_KEYCODE_MINUS:
+                    g_app.speed_scale = ClampF(g_app.speed_scale - 0.10f, 0.20f, 1.50f);
+                    printf("[ball] power scale x%.2f\n", g_app.speed_scale);
+                    fflush(stdout);
+                    break;
+                case SAPP_KEYCODE_EQUAL:
+                    g_app.speed_scale = ClampF(g_app.speed_scale + 0.10f, 0.20f, 1.50f);
+                    printf("[ball] power scale x%.2f\n", g_app.speed_scale);
+                    fflush(stdout);
+                    break;
                 default:
                     break;
             }
@@ -327,8 +491,20 @@ static void app_event(const sapp_event* ev) {
 }
 
 sapp_desc sokol_main(int argc, char* argv[]) {
-    (void)argc;
-    (void)argv;
+    /* Headless verification mode: runs the ball physics checks and exits before
+       a window is ever created, so it is safe to use in scripts/CI. */
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--selftest") == 0) {
+            const int failures = physics_ball_selftest();
+            fflush(stdout);
+            exit((failures == 0) ? 0 : 1);
+        }
+        if ((strcmp(argv[i], "--help") == 0) || (strcmp(argv[i], "-h") == 0)) {
+            printf("usage: football_simulator [--selftest]\n"
+                   "  --selftest   run the headless ball physics checks and exit\n");
+            exit(0);
+        }
+    }
     return (sapp_desc){
         .init_cb = app_init,
         .frame_cb = app_frame,
