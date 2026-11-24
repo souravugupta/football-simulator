@@ -16,6 +16,7 @@
 
 #include <stdbool.h>
 #include "HandmadeMath.h"
+#include "ik_ybot.h"
 
 /* pitch dimensions in metres (FIFA standard) */
 #define FS_PITCH_LENGTH   105.0f
@@ -51,6 +52,7 @@ typedef struct fs_frame_desc_t {
     HMM_Vec3 cam_pos;
     bool     debug_overlay;
     fs_ball_render_t ball;
+    fs_rig_render_t rig;        /* the procedural Y-Bot pose for this frame */
 } fs_frame_desc_t;
 
 void renderer_init(void);

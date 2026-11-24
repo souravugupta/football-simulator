@@ -213,6 +213,37 @@ _Static_assert(sizeof(fs_line_vertex_t) == 16, "debug line vertex must be 16 byt
 #define FS_TURF_G 0.46f
 #define FS_TURF_B 0.18f
 
+/* ------------------------------------------------------------------------------
+   Y-Bot rig meshes (AGENTS.md 5.B)
+
+   sokol_shape has no capsule primitive, so a capsule is built as a cylinder body
+   plus two spherical caps merged into a single mesh with its axis along +Y. Each
+   part is authored at its final dimensions, which lets the rig place limbs with
+   pure rotation + translation (no non-uniform scaling, so nothing gets squashed).
+   ------------------------------------------------------------------------------ */
+enum {
+    FS_RIG_MESH_PELVIS = 0,
+    FS_RIG_MESH_CHEST,
+    FS_RIG_MESH_HEAD,
+    FS_RIG_MESH_UPPER_ARM,
+    FS_RIG_MESH_FOREARM,
+    FS_RIG_MESH_THIGH,
+    FS_RIG_MESH_CALF,
+    FS_RIG_MESH_FOOT,
+    FS_RIG_MESH_COUNT
+};
+
+static const uint8_t FS_RIG_MESH_BY_PART[FS_RIG_PART_COUNT] = {
+    FS_RIG_MESH_PELVIS,
+    FS_RIG_MESH_CHEST,
+    FS_RIG_MESH_HEAD,
+    FS_RIG_MESH_UPPER_ARM, FS_RIG_MESH_UPPER_ARM,
+    FS_RIG_MESH_FOREARM,   FS_RIG_MESH_FOREARM,
+    FS_RIG_MESH_THIGH,     FS_RIG_MESH_THIGH,
+    FS_RIG_MESH_CALF,      FS_RIG_MESH_CALF,
+    FS_RIG_MESH_FOOT,      FS_RIG_MESH_FOOT,
+};
+
 typedef struct fs_mesh_t {
     sg_buffer vbuf;
     sg_buffer ibuf;
@@ -237,6 +268,7 @@ static struct {
     fs_mesh_t turf;
     fs_mesh_t props;
     fs_mesh_t ball;
+    fs_mesh_t rig_meshes[FS_RIG_MESH_COUNT];
     sg_pixel_format color_format;
     sg_pixel_format depth_format;
     int sample_count;
@@ -468,6 +500,51 @@ static fs_mesh_t fs_build_ball(void) {
     return fs_create_mesh(&st, "mesh-ball");
 }
 
+/* capsule: cylinder body + two spherical caps, axis along +Y, centred on origin */
+static fs_mesh_t fs_build_capsule_mesh(float radius, float length, uint32_t color,
+                                       const char* label) {
+    const float half = length * 0.5f;
+    const HMM_Mat4 identity = HMM_Translate(HMM_V3(0.0f, 0.0f, 0.0f));
+    sshape_state_t st = fs_begin_shape();
+    sshape_build_cylinder(&st, &(sshape_cylinder_t){
+        .radius = radius,
+        .height = length,
+        .slices = 14,
+        .stacks = 1,
+        .color = color,
+        .merge = true,
+        .transform = SshapeMat4FromHMM(identity),
+    });
+    for (int cap = 0; cap < 2; cap++) {
+        sshape_build_sphere(&st, &(sshape_sphere_t){
+            .radius = radius,
+            .slices = 14,
+            .stacks = 8,
+            .color = color,
+            .merge = true,
+            .transform = SshapeMat4FromHMM(HMM_Translate(HMM_V3(0.0f,
+                                                                (cap == 0) ? half : -half,
+                                                                0.0f))),
+        });
+    }
+    assert(st.valid);
+    return fs_create_mesh(&st, label);
+}
+
+static fs_mesh_t fs_build_sphere_mesh(float radius, uint32_t color, const char* label) {
+    sshape_state_t st = fs_begin_shape();
+    sshape_build_sphere(&st, &(sshape_sphere_t){
+        .radius = radius,
+        .slices = 16,
+        .stacks = 12,
+        .color = color,
+        .merge = true,
+        .transform = SshapeMat4FromHMM(HMM_Translate(HMM_V3(0.0f, 0.0f, 0.0f))),
+    });
+    assert(st.valid);
+    return fs_create_mesh(&st, label);
+}
+
 
 /* ================================================================================
    GPU resource creation
@@ -559,6 +636,37 @@ static void fs_draw_mesh(const fs_mesh_t* mesh) {
     sg_draw(mesh->base_element, mesh->num_elements, 1);
 }
 
+/*
+    Draws the Y-Bot rig: one draw call per part, sharing the pitch pipeline and
+    its shadow-map bindings. `lit` selects the main pass (shadow texture + the
+    fragment uniform block) or the depth-only shadow pass (vertex block only).
+*/
+static void fs_draw_rig(const fs_rig_render_t* rig, bool lit,
+                        fs_vs_params_t* vs_params, fs_fs_params_t* fs_params) {
+    for (int i = 0; i < rig->count; i++) {
+        const fs_rig_part_instance_t* instance = &rig->parts[i];
+        const fs_mesh_t* mesh = &g_r.rig_meshes[FS_RIG_MESH_BY_PART[instance->part]];
+        vs_params->model = instance->model;
+        if (lit) {
+            sg_apply_bindings(&(sg_bindings){
+                .vertex_buffers[0] = mesh->vbuf,
+                .index_buffer = mesh->ibuf,
+                .views[0] = g_r.shadow_tex,
+                .samplers[0] = g_r.shadow_smp,
+            });
+            fs_params->material = HMM_V4(0.0f, 0.0f, 0.0f, 0.0f); /* flat vertex colour */
+            sg_apply_uniforms(1, &(sg_range){ fs_params, sizeof(*fs_params) });
+        } else {
+            sg_apply_bindings(&(sg_bindings){
+                .vertex_buffers[0] = mesh->vbuf,
+                .index_buffer = mesh->ibuf,
+            });
+        }
+        sg_apply_uniforms(0, &(sg_range){ vs_params, sizeof(*vs_params) });
+        sg_draw(mesh->base_element, mesh->num_elements, 1);
+    }
+}
+
 /* ================================================================================
    Public renderer API
    ================================================================================ */
@@ -583,6 +691,35 @@ void renderer_init(void) {
     g_r.turf = fs_build_turf();
     g_r.props = fs_build_markings_and_goals();
     g_r.ball = fs_build_ball();
+
+    /* Y-Bot rig meshes: shirt / shorts / skin / boots are baked into the vertex
+       colours, which lets every part be drawn with the flat material mode */
+    const uint32_t shirt = sshape_color_4f(0.78f, 0.13f, 0.15f, 1.0f);
+    const uint32_t shorts = sshape_color_4f(0.92f, 0.92f, 0.94f, 1.0f);
+    const uint32_t skin = sshape_color_4f(0.80f, 0.60f, 0.46f, 1.0f);
+    const uint32_t boots = sshape_color_4f(0.07f, 0.07f, 0.10f, 1.0f);
+    g_r.rig_meshes[FS_RIG_MESH_PELVIS] = fs_build_sphere_mesh(FS_YBOT_PELVIS_RADIUS, shorts,
+                                                              "mesh-rig-pelvis");
+    g_r.rig_meshes[FS_RIG_MESH_CHEST] = fs_build_capsule_mesh(FS_YBOT_CHEST_RADIUS,
+                                                              FS_YBOT_CHEST_LENGTH, shirt,
+                                                              "mesh-rig-chest");
+    g_r.rig_meshes[FS_RIG_MESH_HEAD] = fs_build_sphere_mesh(FS_YBOT_HEAD_RADIUS, skin,
+                                                            "mesh-rig-head");
+    g_r.rig_meshes[FS_RIG_MESH_UPPER_ARM] = fs_build_capsule_mesh(FS_YBOT_UPPER_ARM_RADIUS,
+                                                                  FS_YBOT_UPPER_ARM_LENGTH, shirt,
+                                                                  "mesh-rig-upper-arm");
+    g_r.rig_meshes[FS_RIG_MESH_FOREARM] = fs_build_capsule_mesh(FS_YBOT_FOREARM_RADIUS,
+                                                                FS_YBOT_FOREARM_LENGTH, skin,
+                                                                "mesh-rig-forearm");
+    g_r.rig_meshes[FS_RIG_MESH_THIGH] = fs_build_capsule_mesh(FS_YBOT_THIGH_RADIUS,
+                                                              FS_YBOT_THIGH_LENGTH, shorts,
+                                                              "mesh-rig-thigh");
+    g_r.rig_meshes[FS_RIG_MESH_CALF] = fs_build_capsule_mesh(FS_YBOT_CALF_RADIUS,
+                                                             FS_YBOT_CALF_LENGTH, skin,
+                                                             "mesh-rig-calf");
+    g_r.rig_meshes[FS_RIG_MESH_FOOT] = fs_build_capsule_mesh(FS_YBOT_FOOT_RADIUS,
+                                                             FS_YBOT_FOOT_LENGTH, boots,
+                                                             "mesh-rig-foot");
 
     /* shadow map: a single-sample depth image plus its attachment- and texture
        views (this sokol revision binds *views*, not images) */
@@ -824,6 +961,9 @@ void renderer_draw(const fs_frame_desc_t* frame) {
         sg_apply_uniforms(0, &(sg_range){ &shadow_params, sizeof(shadow_params) });
         fs_draw_mesh(&g_r.ball);
     }
+    if (frame->rig.visible) {
+        fs_draw_rig(&frame->rig, false, &shadow_params, NULL);
+    }
     sg_end_pass();
 
     /* ---------------- pass 2: broadcast view of the pitch ---------------------- */
@@ -888,6 +1028,11 @@ void renderer_draw(const fs_frame_desc_t* frame) {
         sg_apply_uniforms(0, &(sg_range){ &vs_params, sizeof(vs_params) });
         sg_apply_uniforms(1, &(sg_range){ &fs_params, sizeof(fs_params) });
         sg_draw(g_r.ball.base_element, g_r.ball.num_elements, 1);
+    }
+
+    /* the Y-Bot: one draw call per body part, all sharing the pitch pipeline */
+    if (frame->rig.visible) {
+        fs_draw_rig(&frame->rig, true, &vs_params, &fs_params);
     }
 
     /* debug overlay */
