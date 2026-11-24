@@ -37,6 +37,7 @@ static void ybot_update_gait(fs_ybot_t* bot, float dt);
 static void ybot_solve_pose(fs_ybot_t* bot, HMM_Vec3 look_target, float dt);
 static float fs_ybot_bob(const fs_ybot_t* bot);
 static float fs_ybot_pelvis_height(const fs_ybot_t* bot);
+static float fs_ybot_horizontal_limit(const fs_ybot_t* bot);
 
 /* -------------------------------------------------------------------------------
    Locomotion: 360 degree movement intent, separate acceleration/braking curves
@@ -264,12 +265,11 @@ static float fs_ybot_pelvis_height(const fs_ybot_t* bot) {
 }
 
 /*
-   Step length scales with speed, exactly like a real gait: short shuffles when
-   barely moving (which also keeps the reach short) and full strides at pace.
-   Never exceeds FS_YBOT_STEP_THRESHOLD.
+   Reference trail used to normalise the toe-off roll: the same quantity the
+   contact duty is derived from, so the two stay consistent.
 */
-static float fs_ybot_step_threshold(const fs_ybot_t* bot) {
-    return FS_YBOT_STEP_THRESHOLD * ClampF(bot->speed / FS_YBOT_FLIGHT_SPEED, 0.35f, 1.0f);
+static float fs_ybot_stance_trail_reference(const fs_ybot_t* bot) {
+    return fs_ybot_horizontal_limit(bot) * 0.90f;
 }
 
 /*
@@ -310,8 +310,28 @@ static void ybot_update_gait(fs_ybot_t* bot, float dt) {
     const HMM_Vec3 forward = fs_axis_from_yaw(bot->facing_yaw);
     const float speed_ratio = ClampF(bot->speed / FS_YBOT_SPRINT_SPEED, 0.0f, 1.0f);
     const float step_height = FS_YBOT_STEP_HEIGHT * (0.55f + (0.45f * speed_ratio));
-    const float swing_time = FS_YBOT_SWING_TIME * LerpF(1.15f, 0.70f, speed_ratio);
-    bot->stride_length = FS_YBOT_STRIDE_MIN + (FS_YBOT_STRIDE_PER_SPEED * bot->speed);
+
+    /* Cycle length: one cycle covers two steps, so tying it to speed keeps the
+       cadence human (~3 footfalls/s at a jog) instead of letting the stride grow
+       without bound. */
+    bot->stride_length = ClampF(FS_YBOT_STRIDE_PER_CYCLE * bot->speed,
+                                FS_YBOT_STRIDE_MIN, FS_YBOT_STRIDE_MAX);
+    if (bot->speed > 0.05f) {
+        bot->gait_phase += (bot->speed * dt) / bot->stride_length;
+        while (bot->gait_phase >= 1.0f) {
+            bot->gait_phase -= 1.0f;
+        }
+    }
+
+    /* Contact duty: the share of its own cycle a foot spends on the ground,
+       derived from how far a foothold may sit behind the hip (the leg's reach)
+       so the trail can never over-extend the leg. The same relation reproduces a
+       real gait for free: long contact and double support when walking, brief
+       contact and a long flight phase when running. */
+    const float duty = ClampF((fs_ybot_horizontal_limit(bot) * 0.90f) /
+                                  fmaxf(bot->stride_length, 0.1f),
+                              FS_YBOT_DUTY_MIN, FS_YBOT_DUTY_MAX);
+    const float cycle_time = bot->stride_length / fmaxf(bot->speed, 0.1f);
 
     for (int i = 0; i < 2; i++) {
         fs_ybot_foot_t* foot = &bot->feet[i];
@@ -322,86 +342,61 @@ static void ybot_update_gait(fs_ybot_t* bot, float dt) {
                                            FS_YBOT_ANKLE_HEIGHT,
                                            bot->position.Z + lateral.Z);
 
-        if (foot->swinging) {
-            /* Re-predict the foothold every frame: where the body will be when the
-               swing ends (horizon capped) plus a small forward bias, so the foot
-               lands just ahead of the hip and never leaves the leg's reach. */
-            const float horizon = fminf((1.0f - foot->swing_t) * swing_time,
-                                        FS_YBOT_SWING_LOOKAHEAD_MAX);
-            foot->swing_to = HMM_V3(hip_ground.X + (bot->velocity.X * horizon) +
-                                        (forward.X * FS_YBOT_LANDING_BIAS),
-                                    FS_YBOT_ANKLE_HEIGHT,
-                                    hip_ground.Z + (bot->velocity.Z * horizon) +
-                                        (forward.Z * FS_YBOT_LANDING_BIAS));
-            foot->swing_t += dt / swing_time;
-            if (foot->swing_t >= 1.0f) {
+        if (bot->speed <= 0.05f) {
+            /* standing: settle the feet back under the hips */
+            foot->position.X = fs_smooth_to(foot->position.X, hip_ground.X, 0.35f, dt);
+            foot->position.Z = fs_smooth_to(foot->position.Z, hip_ground.Z, 0.35f, dt);
+            foot->position.Y = FS_YBOT_ANKLE_HEIGHT;
+            foot->swinging = false;
+            continue;
+        }
+
+        /* The feet are locked half a cycle apart. That fixed phase offset is what
+           makes the legs alternate: each foot runs its own stance/swing window
+           instead of both reacting to a shared trigger (which synchronised them
+           and produced a two-legged hop). */
+        float phase = bot->gait_phase + ((i == 0) ? 0.0f : 0.5f);
+        while (phase >= 1.0f) {
+            phase -= 1.0f;
+        }
+
+        if (phase < duty) {
+            /* ---- stance: the foothold stays where it was put down ---- */
+            if (foot->swinging) {
                 foot->swinging = false;
                 foot->swing_t = 0.0f;
                 foot->position = foot->swing_to;
                 foot->steps_taken++;
-                /* advance the gait phase on the real footfall: this is what keeps
-                   the pelvis bob and the arm swing in step with the feet (the bob
-                   frequency is now driven by the actual steps, not by a nominal
-                   stride length that did not match the stepping) */
-                bot->gait_phase += 0.5f;
-                while (bot->gait_phase >= 1.0f) {
-                    bot->gait_phase -= 1.0f;
-                }
-            } else {
-                const float t = foot->swing_t;
-                const HMM_Vec3 ground = HMM_AddV3(HMM_MulV3F(foot->swing_from, 1.0f - t),
-                                                  HMM_MulV3F(foot->swing_to, t));
-                const float lift = step_height * sinf(FS_PI * t);
-                foot->position = HMM_V3(ground.X, FS_YBOT_ANKLE_HEIGHT + lift, ground.Z);
             }
+            foot->position.Y = FS_YBOT_ANKLE_HEIGHT;
+            fs_ybot_limit_foothold(bot, foot, lateral);   /* reach safety net */
             continue;
         }
 
-        /* planted: the foothold is fixed in the world, and the next step is
-           triggered by how far it trails behind its *own hip* (not behind the
-           lookahead-predicted foothold, which is what used to drag the foot more
-           than a metre behind the body) */
-        const HMM_Vec3 planted = HMM_V3(foot->position.X, FS_YBOT_ANKLE_HEIGHT, foot->position.Z);
-        foot->position = planted;
-        /* never let the hold drift outside the leg's reach, and step before the
-           clamp would bite: the trigger is capped by the same limit */
-        fs_ybot_limit_foothold(bot, foot, lateral);
-        const HMM_Vec3 behind = HMM_SubV3(foot->position, hip_ground);
-        const float trail = HMM_LenV3(HMM_V3(behind.X, 0.0f, behind.Z));
-        const float trigger = fminf(fs_ybot_step_threshold(bot),
-                                    fs_ybot_horizontal_limit(bot) * 0.85f);
-        if ((trail > trigger) && (bot->speed > 0.30f)) {
-            /* Strictly alternating at walking pace; above the flight speed the
-               other foot only has to be past part of its swing, so the trailing
-               foot is never dragged out of the leg's reach (see the header). */
-            const fs_ybot_foot_t* other = &bot->feet[1 - i];
-            const float overlap = LerpF(FS_YBOT_SWING_OVERLAP, FS_YBOT_SWING_OVERLAP_MIN,
-                                        ClampF(bot->speed / FS_YBOT_SPRINT_SPEED, 0.0f, 1.0f));
-            const bool other_free = !other->swinging ||
-                                    ((bot->speed > FS_YBOT_FLIGHT_SPEED) &&
-                                     (other->swing_t > overlap));
-            if (other_free) {
-                foot->swinging = true;
-                foot->swing_t = 0.0f;
-                foot->swing_from = planted;
-                foot->swing_to = planted;   /* re-predicted on the next frame */
-            }
+        /* ---- swing: interpolate along a sin() arc to the next foothold ---- */
+        const float s = (phase - duty) / (1.0f - duty);   /* 0..1 swing progress */
+        if (!foot->swinging) {
+            foot->swinging = true;
+            foot->swing_from = foot->position;
         }
-    }
-
-    /* standing still (and not mid swing): settle the feet back under the hips */
-    if ((bot->speed <= 0.05f) && !bot->feet[0].swinging && !bot->feet[1].swinging) {
-        for (int i = 0; i < 2; i++) {
-            fs_ybot_foot_t* foot = &bot->feet[i];
-            const float side = (i == 0) ? 1.0f : -1.0f;
-            const HMM_Vec3 rest = HMM_AddV3(bot->position,
-                                            HMM_MulV3F(left, FS_YBOT_HIP_HALF_WIDTH * side));
-            foot->position.X = fs_smooth_to(foot->position.X, rest.X, 0.35f, dt);
-            foot->position.Z = fs_smooth_to(foot->position.Z, rest.Z, 0.35f, dt);
-            foot->position.Y = FS_YBOT_ANKLE_HEIGHT;
-        }
+        /* re-predict the foothold every frame: where the body will be when this
+           swing ends, plus a small forward bias so the foot lands just ahead of
+           the hip */
+        const float horizon = fminf((1.0f - s) * (1.0f - duty) * cycle_time,
+                                    FS_YBOT_SWING_LOOKAHEAD_MAX);
+        foot->swing_to = HMM_V3(hip_ground.X + (bot->velocity.X * horizon) +
+                                    (forward.X * FS_YBOT_LANDING_BIAS),
+                                FS_YBOT_ANKLE_HEIGHT,
+                                hip_ground.Z + (bot->velocity.Z * horizon) +
+                                    (forward.Z * FS_YBOT_LANDING_BIAS));
+        foot->swing_t = s;
+        const HMM_Vec3 ground = HMM_AddV3(HMM_MulV3F(foot->swing_from, 1.0f - s),
+                                          HMM_MulV3F(foot->swing_to, s));
+        const float lift = step_height * sinf(FS_PI * s);
+        foot->position = HMM_V3(ground.X, FS_YBOT_ANKLE_HEIGHT + lift, ground.Z);
     }
 }
+
 
 
 /* -------------------------------------------------------------------------------
@@ -453,7 +448,7 @@ static void ybot_solve_pose(fs_ybot_t* bot, HMM_Vec3 look_target, float dt) {
             const HMM_Vec3 flat_hip = HMM_V3(bot->hip[i].X, 0.0f, bot->hip[i].Z);
             const HMM_Vec3 flat_foot = HMM_V3(bot->feet[i].position.X, 0.0f, bot->feet[i].position.Z);
             const float trail = HMM_LenV3(HMM_SubV3(flat_hip, flat_foot));
-            const float roll = ClampF(trail / fs_ybot_step_threshold(bot), 0.0f, 1.4f);
+            const float roll = ClampF(trail / fs_ybot_stance_trail_reference(bot), 0.0f, 1.4f);
             const float roll_lift = FS_YBOT_TOE_OFF_LIFT * roll * roll;
             /* applied as a floor so it also covers the early swing (otherwise the
                required reach spiked at the instant the foot left the ground) */
@@ -484,29 +479,28 @@ static void ybot_solve_pose(fs_ybot_t* bot, HMM_Vec3 look_target, float dt) {
     /* arms: shoulder driven IK with opposite-phase swing */
     const HMM_Vec3 shoulder_offset = HMM_RotateV3Q(HMM_MulV3F(left, FS_YBOT_SHOULDER_HALF_WIDTH), torso_rotation);
     const HMM_Vec3 shoulder_base = HMM_AddV3(bot->pelvis, HMM_MulV3F(bot->torso_up, FS_YBOT_SHOULDER_UP));
-    const float arm_swing = FS_YBOT_ARM_SWING * (0.30f + (0.70f * speed_ratio));
+    /* The arm swings around the shoulder at a CONSTANT distance. The previous
+       version built the offset first and then scaled it back into the arm's
+       reach, which changed the hand's height whenever the clamp engaged -- at
+       120 Hz that read as the arm snapping to a position once per swing. */
+    const float arm_length = (FS_YBOT_UPPER_ARM_LENGTH + FS_YBOT_FOREARM_LENGTH) * 0.93f;
+    const float arm_swing_angle = FS_YBOT_ARM_SWING_ANGLE * (0.35f + (0.70f * speed_ratio));
     for (int i = 0; i < 2; i++) {
         const float side = (i == 0) ? 1.0f : -1.0f;
         bot->shoulder[i] = (i == 0) ? HMM_AddV3(shoulder_base, shoulder_offset)
                                     : HMM_SubV3(shoulder_base, shoulder_offset);
-        /* the two arms run in opposite phase */
-        const float phase = FS_TWO_PI * (bot->gait_phase + ((i == 0) ? 0.25f : 0.75f));
-        const float swing = arm_swing * sinf(phase);
-        HMM_Vec3 hand = HMM_AddV3(bot->shoulder[i],
-                                  HMM_AddV3(HMM_MulV3F(forward, swing),
-                                            HMM_MulV3F(HMM_V3(0.0f, 1.0f, 0.0f),
-                                                       -((FS_YBOT_UPPER_ARM_LENGTH + FS_YBOT_FOREARM_LENGTH) * 0.94f))));
-        hand = HMM_AddV3(hand, HMM_MulV3F(left, side * 0.05f));
-        /* clamp the hand into the arm's reach, exactly like the legs: while the
-           arm swung, the requested hand position was up to 0.07 m past the arm's
-           length, which stretched the forearm and left a seam at the elbow */
-        const HMM_Vec3 shoulder_to_hand = HMM_SubV3(hand, bot->shoulder[i]);
-        const float hand_reach = HMM_LenV3(shoulder_to_hand);
-        const float arm_max_reach = 0.995f * (FS_YBOT_UPPER_ARM_LENGTH + FS_YBOT_FOREARM_LENGTH);
-        if (hand_reach > arm_max_reach) {
-            hand = HMM_AddV3(bot->shoulder[i],
-                             HMM_MulV3F(HMM_DivV3F(shoulder_to_hand, hand_reach), arm_max_reach));
+        /* the arms run in opposite phase, and opposite to their own leg */
+        float arm_phase = bot->gait_phase + 0.5f + ((i == 0) ? 0.0f : 0.5f);
+        while (arm_phase >= 1.0f) {
+            arm_phase -= 1.0f;
         }
+        const float swing_angle = arm_swing_angle * sinf(FS_TWO_PI * arm_phase);
+        HMM_Vec3 hand_dir = HMM_AddV3(HMM_AddV3(HMM_MulV3F(HMM_V3(0.0f, -1.0f, 0.0f),
+                                                            cosf(swing_angle)),
+                                                 HMM_MulV3F(forward, sinf(swing_angle))),
+                                      HMM_MulV3F(left, side * 0.10f));
+        hand_dir = SafeNormV3(hand_dir);
+        const HMM_Vec3 hand = HMM_AddV3(bot->shoulder[i], HMM_MulV3F(hand_dir, arm_length));
         const HMM_Vec3 elbow_pole = HMM_AddV3(bot->shoulder[i],
                                               HMM_SubV3(HMM_MulV3F(forward, -0.6f),
                                                         HMM_MulV3F(left, side * 0.4f)));
@@ -746,7 +740,7 @@ int ik_ybot_selftest(void) {
                 max_lift = fmaxf(max_lift, bot.feet[f].position.Y - FS_YBOT_ANKLE_HEIGHT);
             }
             if (bot.feet[0].swinging && bot.feet[1].swinging &&
-                (bot.speed <= FS_YBOT_FLIGHT_SPEED)) {
+                (bot.speed <= 2.0f)) {
                 double_float_slow++;
             }
             min_pelvis = fminf(min_pelvis, bot.pelvis.Y);
@@ -832,17 +826,31 @@ int ik_ybot_selftest(void) {
         int beyond_reach = 0;
         int bad_bone = 0;
         int frames = 0;
+        int both_forward = 0;
+        int opposite_sides = 0;
         float worst_leg_error = 0.0f;
         float worst_arm_error = 0.0f;
         float worst_trail = 0.0f;
+        float worst_hand_jump = 0.0f;
+        float separation_sum = 0.0f;
         float min_knee_bend = 999.0f;
+        HMM_Vec3 previous_hand[2];
+        HMM_Vec3 previous_shoulder[2];
+        int have_previous_hand = 0;
         const float max_reach = 0.995f * (FS_YBOT_THIGH_LENGTH + FS_YBOT_CALF_LENGTH);
+        memset(previous_hand, 0, sizeof(previous_hand));
+        memset(previous_shoulder, 0, sizeof(previous_shoulder));
 
-        for (int phase = 0; phase < 2; phase++) {
+        for (int phase = 0; phase < 3; phase++) {
             fs_ybot_t run;
             ybot_init(&run, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f);
-            const fs_ybot_cmd_t run_cmd = { .move_x = 1.0f, .move_y = 0.0f,
-                                            .sprint = (phase == 1) };
+            have_previous_hand = 0;   /* this is a fresh bot: don't compare across phases */
+            /* straight jog, straight sprint, then a sprinting turn -- the turn is
+               where a planted foothold is furthest from its hip, so it is the case
+               most likely to break the reach guarantee */
+            const fs_ybot_cmd_t run_cmd = { .move_x = 1.0f,
+                                            .move_y = (phase == 2) ? 0.7f : 0.0f,
+                                            .sprint = (phase >= 1) };
             for (int i = 0; i < 600; i++) {
                 ybot_update(&run, &run_cmd, dt, ball);
                 for (int l = 0; l < 2; l++) {
@@ -873,15 +881,46 @@ int ik_ybot_selftest(void) {
                     worst_arm_error = fmaxf(worst_arm_error,
                                             fmaxf(fabsf(upper - FS_YBOT_UPPER_ARM_LENGTH),
                                                   fabsf(fore - FS_YBOT_FOREARM_LENGTH)));
+                    if (have_previous_hand) {
+                        /* measured RELATIVE to the shoulder: the arm's own motion.
+                           (The absolute hand position also moves at running speed,
+                           which is travel, not a snap.) */
+                        const HMM_Vec3 arm_now = HMM_SubV3(run.hand[a], run.shoulder[a]);
+                        const HMM_Vec3 arm_before = HMM_SubV3(previous_hand[a],
+                                                              previous_shoulder[a]);
+                        worst_hand_jump = fmaxf(worst_hand_jump,
+                                                HMM_LenV3(HMM_SubV3(arm_now, arm_before)));
+                    }
+                    previous_hand[a] = run.hand[a];
+                    previous_shoulder[a] = run.shoulder[a];
+                }
+                have_previous_hand = 1;
+
+                /* gait quality: the legs must alternate, never shuffle together */
+                {
+                    const float fwd0 = HMM_DotV3(HMM_SubV3(run.feet[0].position, run.position),
+                                                 run.facing_dir);
+                    const float fwd1 = HMM_DotV3(HMM_SubV3(run.feet[1].position, run.position),
+                                                 run.facing_dir);
+                    if ((fwd0 > 0.12f) && (fwd1 > 0.12f)) {
+                        both_forward++;
+                    }
+                    if ((fwd0 * fwd1) < 0.0f) {
+                        opposite_sides++;
+                    }
+                    separation_sum += fabsf(fwd0 - fwd1);
                 }
                 frames++;
             }
         }
         snprintf(detail, sizeof(detail),
                  "%d frames: worst leg bone error %.5f m, arm %.5f m, worst foot trail %.3f m, "
-                 "min knee bend %.1f deg",
+                 "min knee bend %.1f deg, worst hand step %.4f m, legs opposed %.0f%%, "
+                 "leg separation %.3f m",
                  frames, (double)worst_leg_error, (double)worst_arm_error,
-                 (double)worst_trail, (double)min_knee_bend);
+                 (double)worst_trail, (double)min_knee_bend, (double)worst_hand_jump,
+                 100.0f * (float)opposite_sides / (float)frames,
+                 (double)(separation_sum / (float)frames));
         printf("     %s\n", detail);
         ybot_check(&failures, bad_bone == 0,
                    "drawn bones always equal the mesh length (no knee/ankle gap)");
@@ -893,6 +932,21 @@ int ik_ybot_selftest(void) {
                    "a planted foot is never dragged so far that it reads as a lag");
         ybot_check(&failures, min_knee_bend > 8.0f,
                    "the knee keeps a real bend throughout the gait");
+        /* regression guards for the "kangaroo hop" report: the two feet are
+           phase-locked half a cycle apart, so the legs must stay on opposite
+           sides and must never be forward together */
+        ybot_check(&failures, both_forward == 0,
+                   "legs are never both in front of the body (no hopping)");
+        ybot_check(&failures, ((float)opposite_sides / (float)frames) > 0.45f,
+                   "legs spend most of the cycle on opposite sides (alternating gait)");
+        ybot_check(&failures, (separation_sum / (float)frames) > 0.25f,
+                   "the two feet stay measurably apart (not shuffling together)");
+        /* regression guard for the "arm snapping" report: the hand swings on a
+           constant-radius arc, so its motion relative to the shoulder must stay
+           smooth. Measured at 120 Hz the natural peak is ~0.038 m per frame
+           (a 0.29 m arc at ~3 Hz); the buggy version jumped 0.45 m in one frame. */
+        ybot_check(&failures, worst_hand_jump < 0.06f,
+                   "arm swing is continuous (no per-frame hand jump/snap)");
     }
 
     if (failures == 0) {

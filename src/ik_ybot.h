@@ -51,37 +51,28 @@
 #define FS_YBOT_BRAKE_ACCEL        14.0f    /* m/s^2 */
 #define FS_YBOT_SLOW_TURN_RATE      7.0f    /* rad/s at low speed */
 #define FS_YBOT_FAST_TURN_RATE      2.4f    /* rad/s at full sprint */
-#define FS_YBOT_STRIDE_MIN          0.95f   /* m per full gait cycle at rest */
-#define FS_YBOT_STRIDE_PER_SPEED    0.135f  /* extra stride per m/s */
-/* A planted foot is re-lifted once it trails this far behind its own hip
-   projection. NOTE: this is measured against the *hip*, not against the
-   lookahead-predicted foothold -- measuring against the prediction let the foot
-   be dragged more than a metre behind the body, which is what made the leg look
-   like it lagged and stretched. */
-#define FS_YBOT_STEP_THRESHOLD      0.40f   /* m of trail before the foot lifts */
+#define FS_YBOT_STRIDE_PER_CYCLE    0.66f   /* s of cycle per m/s (stride = 0.66*v) */
+#define FS_YBOT_STRIDE_MIN          0.90f   /* m per gait cycle at a walk */
+#define FS_YBOT_STRIDE_MAX          3.20f   /* m per gait cycle at a sprint */
 #define FS_YBOT_STEP_HEIGHT         0.16f   /* m, peak of the swing arc */
-#define FS_YBOT_SWING_TIME          0.30f   /* s for one swing at jog pace */
 #define FS_YBOT_LANDING_BIAS        0.16f   /* m, foot lands slightly ahead */
 #define FS_YBOT_SWING_LOOKAHEAD_MAX 0.16f   /* s, cap on the footstep prediction */
+/* Contact duty (the fraction of its own cycle a foot spends on the ground) is
+   derived at runtime from how far a foothold may sit behind the hip, i.e. from
+   the leg's reach. That both bounds the trail and reproduces a real gait: long
+   contact with double support at walking pace, brief contact plus a long flight
+   phase when running. These are the clamps on that derivation. */
+#define FS_YBOT_DUTY_MIN            0.15f
+#define FS_YBOT_DUTY_MAX            0.65f
 /* Toe-off: as a planted foot trails behind, the ankle rises (the foot rolls onto
    the toes). This is what buys the horizontal room needed at the end of stance --
    without it the leg is dragged straight and the IK has to clamp. */
 #define FS_YBOT_TOE_OFF_LIFT        0.170f  /* m of ankle lift at full trail */
-/* Above this speed a real runner has a flight phase, so a foot may lift while the
-   other is part way through its swing. Without the overlap the trailing foot has
-   to wait out the whole swing (~1.2 m of body travel at jog pace), which no
-   0.87 m leg can absorb. Below the threshold the gait stays strictly alternating
-   (a walk never has a flight phase). */
-#define FS_YBOT_FLIGHT_SPEED        2.4f    /* m/s */
-#define FS_YBOT_SWING_OVERLAP       0.35f   /* fraction of the other swing at the
-                                               flight threshold, shrinking to
-                                               FS_YBOT_SWING_OVERLAP_MIN at sprint */
-#define FS_YBOT_SWING_OVERLAP_MIN   0.05f
 /* a real runner drops the hips: this is what gives the knee room to flex */
 #define FS_YBOT_RUN_CROUCH          0.060f  /* m at full sprint */
 #define FS_YBOT_BOB_MIN             0.018f  /* m, pelvis bob at walking pace */
 #define FS_YBOT_BOB_MAX             0.070f  /* m, pelvis bob at full sprint */
-#define FS_YBOT_ARM_SWING           0.34f   /* m, +/- hand travel amplitude */
+#define FS_YBOT_ARM_SWING_ANGLE     0.55f   /* rad, ramped in with speed */
 #define FS_YBOT_HEAD_TURN_LIMIT     1.35f   /* rad, head yaw relative to torso */
 
 /* -------------------------------------------------------------------------------
