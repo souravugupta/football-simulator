@@ -1,0 +1,122 @@
+#ifndef FS_PLAYER_CTRL_H
+#define FS_PLAYER_CTRL_H
+
+/*
+    player_ctrl.h -- PES 2013 "FullControl" player-ball interface (AGENTS.md
+    section 5.C, Milestone 4).
+
+    Wraps the procedural Y-Bot (ik_ybot.c) and connects it to the shared ball
+    (physics_ball.c) with:
+
+      * discrete, stride-synced dribble taps -- the ball is never hard-parented
+        to the feet; each tap is a small impulse that pushes the ball ahead
+        along the left-stick vector
+      * R1 sprint knock-on (double-tap R1, or right-stick flick while sprinting)
+        kicks the ball 2.5-4.0 m ahead into open space
+      * R2 close control / shielding -- 360° omnidirectional movement at a
+        capped speed, short touches, torso shielded toward the goal
+      * dynamic first touch / trapping of incoming passes (speed > 3.0 m/s)
+        entering the player's reach (< 1.1 m)
+
+    Nothing here touches sokol_gfx or sokol_app: the module is pure C11 and is
+    exercised headlessly by player_ctrl_selftest().
+*/
+
+#include <stdbool.h>
+#include "HandmadeMath.h"
+#include "ik_ybot.h"
+#include "physics_ball.h"
+
+/* ---- control radius tuning (AGENTS.md 5.C.2, 5.C.4) ---- */
+#define FS_PLAYER_CONTROL_RADIUS      0.85f   /* m: ball is "at the feet" */
+#define FS_PLAYER_DRIBBLE_GAP         0.45f   /* m: dribble setpoint ahead of the player */
+#define FS_PLAYER_CLOSE_GAP           0.35f   /* m: shorter R2 close-control setpoint */
+#define FS_PLAYER_DRIBBLE_CYCLE       0.36f   /* s: nominal stride period the tap corrects over */
+#define FS_PLAYER_DRIBBLE_COOLDOWN    0.25f   /* s: min time between taps   */
+#define FS_PLAYER_KNOCK_ON_DIST       3.25f   /* m: knock-on kick distance   */
+#define FS_PLAYER_KNOCK_ON_MIN_DIST   2.50f   /* m: minimum knock-on distance */
+#define FS_PLAYER_KNOCK_ON_MAX_DIST   4.00f   /* m: maximum knock-on distance */
+#define FS_PLAYER_KNOCK_ON_WINDOW     0.35f   /* s: double-tap R1 window     */
+#define FS_PLAYER_TRAP_REACH          1.10f   /* m: can trap balls this close */
+#define FS_PLAYER_TRAP_SPEED_MIN      3.00f   /* m/s: ball must be this fast */
+/* A ball only counts as *incoming* if it is closing on the player at least this
+   fast. Without it the player's own dribble tap (which leaves the ball moving
+   faster than 3 m/s, just ahead of him) would be mistaken for a pass and
+   repeatedly cushioned. */
+#define FS_PLAYER_TRAP_CLOSING_MIN    2.50f   /* m/s closing speed */
+#define FS_PLAYER_TRAP_ENERGY_KEEP    0.15f   /* R2 trap keeps 15% (~85% kill) */
+#define FS_PLAYER_TOUCH_CUSHION       0.70f   /* standard touch keeps 70%   */
+/* Duration of the procedural foot-to-ball contact blend (s). Long enough to read
+   at 120 Hz, short enough that the foot rejoins the gait immediately. */
+#define FS_PLAYER_TOUCH_TIME          0.18f
+
+/* Movement intent built by the app from gamepad/keyboard, passed to the player. */
+typedef struct fs_player_cmd_t {
+    float move_x;               /* -1..1, world +X (already camera-relative -> world) */
+    float move_y;               /* -1..1, world +Z */
+    bool  sprint;               /* R1 */
+    bool  close_control;        /* R2 held */
+    /* Kick buttons (wired now, fired in M5): */
+    bool  pass;                 /* A / Cross   -- ground pass        */
+    bool  through_ball;         /* Y / Triangle -- through ball      */
+    bool  cross_loft;           /* B / Circle  -- lofted pass / cross */
+    bool  shoot;                /* X / Square  -- manual shot        */
+} fs_player_cmd_t;
+
+/* Public player state. The ybot is embedded; the ball is shared (not owned). */
+typedef struct fs_player_t {
+    fs_ybot_t   ybot;
+    fs_ball_t*  ball;           /* the shared simulation ball */
+
+    /* dribble */
+    float       dribble_cooldown; /* s remaining before the next tap */
+    float       dribble_dir_x;    /* aim direction of the last tap   */
+    float       dribble_dir_z;
+
+    /* knock-on */
+    float       knock_on_timer;   /* s remaining before knock-on fires */
+    float       knock_on_dir_x;
+    float       knock_on_dir_z;
+    bool        knock_on_pending; /* double-tap detected, awaiting fire */
+    int         last_r1_press;    /* frame of last R1 press (for double tap) */
+
+    /* close control */
+    bool        close_control;    /* R2 held this frame */
+
+    /* first touch / trap */
+    bool        trapping;         /* in a trap sequence */
+    float       trap_timer;       /* s remaining in the trap */
+    HMM_Vec3    trap_target;      /* where the ball should settle */
+    bool        ball_in_reach;    /* was the ball inside the trap reach last step */
+
+    /* foot-to-ball contact blend (drives the kicking foot onto the ball) */
+    int         touch_foot;       /* 0 = left, 1 = right */
+    float       touch_timer;      /* s remaining in the contact window */
+    HMM_Vec3    touch_point;      /* ankle target where the foot meets the ball */
+
+    /* internal: footfall / double-tap tracking */
+    int         last_footfall_total; /* total steps at last dribble check */
+    float       r1_press_timer;    /* s since last R1 press (knock-on detect) */
+    bool        r1_was_pressed;    /* previous-frame R1 state */
+} fs_player_t;
+
+/* Places the player at rest at `position` (y forced to 0), sharing `ball`. */
+void player_init(fs_player_t* player, HMM_Vec3 position, float facing_yaw,
+                 fs_ball_t* ball);
+
+/* Advances the player one fixed substep: reads intent, applies dribble /
+   knock-on / trap impulses to the shared ball, then runs the Y-Bot gait and
+   IK pose. `look_target` is where the head looks (the ball). `dt` must be
+   the fixed simulation step (1/120 s). */
+void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
+                   HMM_Vec3 look_target);
+
+/* Fills the render instance list from the solved Y-Bot pose. */
+void player_build_render(const fs_player_t* player, fs_rig_render_t* out);
+
+/* Headless verification: dribble cadence, knock-on distance, trap energy
+   absorption, ball never hard-parented, foot-tap timing. Prints a report and
+   returns the number of failed checks (0 == everything passed). */
+int player_ctrl_selftest(void);
+
+#endif /* FS_PLAYER_CTRL_H */

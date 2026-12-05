@@ -38,6 +38,7 @@ static void ybot_solve_pose(fs_ybot_t* bot, HMM_Vec3 look_target, float dt);
 static float fs_ybot_bob(const fs_ybot_t* bot);
 static float fs_ybot_pelvis_height(const fs_ybot_t* bot);
 static float fs_ybot_horizontal_limit(const fs_ybot_t* bot);
+static void fs_ybot_blend_contact(fs_ybot_t* bot, int i);
 
 /* -------------------------------------------------------------------------------
    Locomotion: 360 degree movement intent, separate acceleration/braking curves
@@ -305,6 +306,24 @@ static void fs_ybot_limit_foothold(fs_ybot_t* bot, fs_ybot_foot_t* foot,
     }
 }
 
+/*
+   Foot-to-ball contact blend (Milestone 4). During a dribble touch or a trap the
+   kicking foot is driven onto the ball: the ankle target is blended towards the
+   contact point so the foot visibly meets the ball. The reach clamp in
+   ybot_solve_pose() still applies afterwards, so every bone stays exactly one
+   mesh length long even when the ball is at the edge of the leg's reach.
+*/
+static void fs_ybot_blend_contact(fs_ybot_t* bot, int i) {
+    if (!bot->touch_active || (i != bot->touch_foot) || (bot->touch_weight <= 0.0f)) {
+        return;
+    }
+    const float w = ClampF(bot->touch_weight, 0.0f, 1.0f);
+    fs_ybot_foot_t* foot = &bot->feet[i];
+    foot->position.X = LerpF(foot->position.X, bot->touch_point.X, w);
+    foot->position.Y = LerpF(foot->position.Y, bot->touch_point.Y, w);
+    foot->position.Z = LerpF(foot->position.Z, bot->touch_point.Z, w);
+}
+
 static void ybot_update_gait(fs_ybot_t* bot, float dt) {
     const HMM_Vec3 left = fs_left_from_yaw(bot->facing_yaw);
     const HMM_Vec3 forward = fs_axis_from_yaw(bot->facing_yaw);
@@ -348,6 +367,7 @@ static void ybot_update_gait(fs_ybot_t* bot, float dt) {
             foot->position.Z = fs_smooth_to(foot->position.Z, hip_ground.Z, 0.35f, dt);
             foot->position.Y = FS_YBOT_ANKLE_HEIGHT;
             foot->swinging = false;
+            fs_ybot_blend_contact(bot, i);
             continue;
         }
 
@@ -370,6 +390,7 @@ static void ybot_update_gait(fs_ybot_t* bot, float dt) {
             }
             foot->position.Y = FS_YBOT_ANKLE_HEIGHT;
             fs_ybot_limit_foothold(bot, foot, lateral);   /* reach safety net */
+            fs_ybot_blend_contact(bot, i);
             continue;
         }
 
@@ -394,6 +415,7 @@ static void ybot_update_gait(fs_ybot_t* bot, float dt) {
                                           HMM_MulV3F(foot->swing_to, s));
         const float lift = step_height * sinf(FS_PI * s);
         foot->position = HMM_V3(ground.X, FS_YBOT_ANKLE_HEIGHT + lift, ground.Z);
+        fs_ybot_blend_contact(bot, i);
     }
 }
 
@@ -625,6 +647,11 @@ void ybot_update(fs_ybot_t* bot, const fs_ybot_cmd_t* cmd, float dt, HMM_Vec3 lo
     bot->facing_yaw = fs_wrap_pi(bot->facing_yaw);
 
     ybot_update_mechanics(bot, dt, previous_speed, previous_facing);
+    /* foot-to-ball contact blend request (Milestone 4); read by the gait */
+    bot->touch_active = cmd->touch_active;
+    bot->touch_foot = cmd->touch_foot;
+    bot->touch_point = cmd->touch_point;
+    bot->touch_weight = cmd->touch_weight;
     ybot_update_gait(bot, dt);
     ybot_solve_pose(bot, look_target, dt);
 }

@@ -29,6 +29,7 @@
 #include "log.h"
 #include "input.h"
 #include "ik_ybot.h"
+#include "player_ctrl.h"
 #include "math_ext.h"
 #include "physics_ball.h"
 #include "renderer.h"
@@ -74,9 +75,9 @@ typedef struct fs_app_t {
     float speed_scale;
     float spin_scale;
 
-    /* Milestone 3: gamepad state and the procedural player */
+    /* Milestone 3: gamepad state and the procedural player (Milestone 4: ball control) */
     fs_input_t input;
-    fs_ybot_t player;
+    fs_player_t player;
     fs_rig_render_t rig;
     bool demo_mode;             /* scripted circular run, for testing without a pad */
     float demo_time;
@@ -240,8 +241,8 @@ static void app_camera_recentre(void) {
     fs_camera_reset(cam);
     /* the camera offset is (sin yaw, 0, cos yaw) * distance, so "behind the
        player" means yaw = -(facing + 90 degrees) */
-    cam->yaw = -(g_app.player.facing_yaw + FS_HALF_PI);
-    cam->focus = HMM_AddV3(g_app.player.position, HMM_V3(0.0f, 1.05f, 0.0f));
+    cam->yaw = -(g_app.player.ybot.facing_yaw + FS_HALF_PI);
+    cam->focus = HMM_AddV3(g_app.player.ybot.position, HMM_V3(0.0f, 1.05f, 0.0f));
     cam->eye = HMM_AddV3(cam->focus, fs_camera_offset(cam));
     cam->look_at = cam->focus;
 }
@@ -251,9 +252,12 @@ static void app_camera_recentre(void) {
     when no pad is attached (WASD/arrows move, Space sprints, ctrl closes down),
     and a scripted circle in --demo mode. The stick is camera-relative, so the
     intent is rotated into world space here.
+
+    Kick buttons (pass / through / cross / shoot) are wired now but acted on in
+    Milestone 5 -- the power gauge and launch logic live there.
 */
-static fs_ybot_cmd_t app_build_command(void) {
-    fs_ybot_cmd_t cmd;
+static fs_player_cmd_t app_build_command(void) {
+    fs_player_cmd_t cmd;
     memset(&cmd, 0, sizeof(cmd));
 
     float stick_x = g_app.input.move_x;
@@ -288,6 +292,11 @@ static fs_ybot_cmd_t app_build_command(void) {
     cmd.move_y = world.Z;
     cmd.sprint = sprint;
     cmd.close_control = close_control;
+    /* kick buttons: read from gamepad (M5 will act on them) */
+    cmd.pass = g_app.input.pass;
+    cmd.through_ball = g_app.input.through_ball;
+    cmd.cross_loft = g_app.input.cross_loft;
+    cmd.shoot = g_app.input.shoot;
     return cmd;
 }
 
@@ -310,6 +319,43 @@ static void app_queue_bot_debug(const fs_ybot_t* bot) {
                         HMM_V4(0.60f, 1.00f, 0.60f, 1.0f));
 }
 
+/* Milestone 4: the ball-control radius, the link to the ball and the procedural
+   foot-to-ball contact point, so the dribble/trap behaviour can be inspected. */
+static void app_queue_player_debug(const fs_player_t* p) {
+    const HMM_Vec4 cyan = HMM_V4(0.25f, 0.85f, 1.00f, 1.0f);
+    const HMM_Vec4 yellow = HMM_V4(1.00f, 0.85f, 0.20f, 1.0f);
+    const HMM_Vec4 red = HMM_V4(1.00f, 0.30f, 0.30f, 1.0f);
+    const HMM_Vec4 green = HMM_V4(0.35f, 1.00f, 0.45f, 1.0f);
+
+    /* control radius ring on the turf */
+    const int segments = 40;
+    HMM_Vec3 prev = HMM_V3(p->ybot.position.X + FS_PLAYER_CONTROL_RADIUS, 0.0f,
+                           p->ybot.position.Z);
+    for (int i = 1; i <= segments; i++) {
+        const float a = FS_TWO_PI * ((float)i / (float)segments);
+        const HMM_Vec3 cur = HMM_V3(p->ybot.position.X + (cosf(a) * FS_PLAYER_CONTROL_RADIUS),
+                                    0.0f,
+                                    p->ybot.position.Z + (sinf(a) * FS_PLAYER_CONTROL_RADIUS));
+        renderer_debug_line(prev, cur, cyan);
+        prev = cur;
+    }
+
+    /* player -> ball link, tinted while the ball is under control */
+    const HMM_Vec4 link = (p->ball != NULL) &&
+                          (HMM_LenV3(HMM_SubV3(p->ball->pos, p->ybot.position)) <
+                           FS_PLAYER_CONTROL_RADIUS)
+                        ? green : yellow;
+    if (p->ball != NULL) {
+        renderer_debug_line(HMM_AddV3(p->ybot.position, HMM_V3(0.0f, 0.05f, 0.0f)),
+                            p->ball->pos, link);
+    }
+
+    /* the procedural contact point while a touch is playing */
+    if (p->touch_timer > 0.0f) {
+        renderer_debug_marker(p->touch_point, 0.14f, red);
+    }
+}
+
 /* -------------------------------------------------------------------------------
    fixed-timestep simulation update (always called with FS_FIXED_DT)
    ------------------------------------------------------------------------------- */
@@ -320,15 +366,15 @@ static void app_update(float dt) {
     /* --- Milestone 2: ball physics on the fixed 120 Hz substep --- */
     physics_ball_step(&g_app.ball, &g_app.ball_params, dt);
 
-    /* --- Milestone 3: procedural player locomotion (gamepad / keyboard / demo) --- */
-    const fs_ybot_cmd_t cmd = app_build_command();
-    ybot_update(&g_app.player, &cmd, dt, g_app.ball.pos);
+    /* --- Milestone 3+4: procedural player + ball control --- */
+    const fs_player_cmd_t cmd = app_build_command();
+    player_update(&g_app.player, &cmd, dt, g_app.ball.pos);
     if (g_app.demo_mode) {
         g_app.demo_time += dt;
         /* keep the scripted demo framed behind the player (smoothly). The
            interactive camera is deliberately left alone here: it only recentres
            when the player asks for it with L1 / R, per AGENTS.md. */
-        const float desired_yaw = -(g_app.player.facing_yaw + FS_HALF_PI);
+        const float desired_yaw = -(g_app.player.ybot.facing_yaw + FS_HALF_PI);
         float delta = desired_yaw - cam->yaw;
         while (delta > FS_PI) {
             delta -= FS_TWO_PI;
@@ -341,8 +387,8 @@ static void app_update(float dt) {
 
     /* the broadcast camera frames the player, with a little velocity lead so the
        view opens up ahead of a run */
-    const HMM_Vec3 framing = HMM_AddV3(HMM_AddV3(g_app.player.position, HMM_V3(0.0f, 1.05f, 0.0f)),
-                                       HMM_MulV3F(g_app.player.velocity, 0.22f));
+    const HMM_Vec3 framing = HMM_AddV3(HMM_AddV3(g_app.player.ybot.position, HMM_V3(0.0f, 1.05f, 0.0f)),
+                                       HMM_MulV3F(g_app.player.ybot.velocity, 0.22f));
     cam->focus = framing;
 
     /* orbit, tilt and zoom */
@@ -395,10 +441,10 @@ static void app_update(float dt) {
                ball->omega.X, ball->omega.Y, ball->omega.Z, HMM_LenV3(ball->omega),
                ball->bounce_count, ball->at_rest ? " (at rest)" : "");
         printf("[bot] pos(%.1f %.1f) speed %.2f m/s facing %.0f deg gait %.2f steps L%d/R%d lean %.1f deg%s\n",
-               g_app.player.position.X, g_app.player.position.Z, g_app.player.speed,
-               RadToDeg(g_app.player.facing_yaw), g_app.player.gait_phase,
-               g_app.player.feet[0].steps_taken, g_app.player.feet[1].steps_taken,
-               RadToDeg(g_app.player.lean_roll),
+               g_app.player.ybot.position.X, g_app.player.ybot.position.Z, g_app.player.ybot.speed,
+               RadToDeg(g_app.player.ybot.facing_yaw), g_app.player.ybot.gait_phase,
+               g_app.player.ybot.feet[0].steps_taken, g_app.player.ybot.feet[1].steps_taken,
+               RadToDeg(g_app.player.ybot.lean_roll),
                g_app.input.connected ? " [gamepad]" : " [keyboard]");
         fflush(stdout);
     }
@@ -456,9 +502,9 @@ static void app_init(void) {
     g_app.speed_scale = 1.0f;
     g_app.spin_scale = 1.0f;
 
-    /* Milestone 3: input bridge and the procedural player */
+    /* Milestone 3: input bridge and the procedural player (Milestone 4: ball control) */
     fs_input_reset(&g_app.input);
-    ybot_init(&g_app.player, app_player_spawn(), 0.35f);
+    player_init(&g_app.player, app_player_spawn(), 0.35f, &g_app.ball);
     memset(&g_app.rig, 0, sizeof(g_app.rig));
     g_app.demo_mode = g_requested_demo;
     g_app.demo_time = 0.0f;
@@ -471,10 +517,12 @@ static void app_init(void) {
     }
     app_camera_recentre();
 
-    printf("[app] Football Simulator -- Milestone 3 (gamepad bridge + procedural Y-Bot IK locomotion)\n");
+    printf("[app] Football Simulator -- Milestone 4 (gamepad bridge + Y-Bot IK + dribble/trap)\n");
     printf("[app] fixed timestep: %.1f Hz | camera: Q/E orbit, Z/X zoom, C/V tilt, R recentre\n",
            1.0f / FS_FIXED_DT);
     printf("[app] player: WASD/arrows move, SPACE sprint, LEFT CTRL close control\n");
+    printf("[app] controls: stride-synced dribble taps | double-tap SPACE to knock the ball on\n");
+    printf("[app] first touch: run onto a pass | hold LEFT CTRL (R2) to trap it dead\n");
     printf("[app] gamepad: left stick move, R1 sprint, R2 close control, L1 recentre camera, Select debug\n");
     printf("[app] TAB debug overlay | O auto-orbit | ESC quit\n");
     printf("[app] launcher: 1-6 preset, ENTER fire at the centre spot, [ ] spin, - = power, B reset ball\n");
@@ -539,11 +587,12 @@ static void app_frame(void) {
     if (g_app.debug_overlay) {
         app_queue_debug_overlay(cam);
         app_queue_ball_debug(&g_app.ball, &g_app.ball_params);
-        app_queue_bot_debug(&g_app.player);
+        app_queue_bot_debug(&g_app.player.ybot);
+        app_queue_player_debug(&g_app.player);
     }
 
     /* solve the Y-Bot pose for this frame and hand it to the renderer */
-    ybot_build_render(&g_app.player, &g_app.rig);
+    player_build_render(&g_app.player, &g_app.rig);
 
     renderer_draw(&(fs_frame_desc_t){
         .view_proj = view_proj,
@@ -649,8 +698,9 @@ sapp_desc sokol_main(int argc, char* argv[]) {
         if (strcmp(argv[i], "--selftest") == 0) {
             const int physics_failures = physics_ball_selftest();
             const int ik_failures = ik_ybot_selftest();
+            const int player_failures = player_ctrl_selftest();
             fflush(stdout);
-            exit((physics_failures + ik_failures) == 0 ? 0 : 1);
+            exit((physics_failures + ik_failures + player_failures) == 0 ? 0 : 1);
         }
         if (strcmp(argv[i], "--demo") == 0) {
             g_requested_demo = true;

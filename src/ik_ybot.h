@@ -119,6 +119,14 @@ typedef struct fs_ybot_cmd_t {
     float move_y;               /* -1..1, world +Z */
     bool sprint;                /* R1 */
     bool close_control;         /* R2 held */
+
+    /* Optional foot-to-ball contact blend (Milestone 4). When `touch_active` is
+       set, the chosen foot's ankle target is blended towards `touch_point`, so
+       the foot is procedurally driven onto the ball for a touch or a trap. */
+    bool touch_active;
+    int touch_foot;             /* 0 = left, 1 = right */
+    HMM_Vec3 touch_point;       /* ankle target where the foot meets the ball */
+    float touch_weight;         /* 0..1 blend amount */
 } fs_ybot_cmd_t;
 
 typedef struct fs_ybot_foot_t {
@@ -147,6 +155,12 @@ typedef struct fs_ybot_t {
 
     /* smoothed head aim */
     HMM_Vec3 look_direction;
+
+    /* foot-to-ball contact blend (Milestone 4), copied from the command each step */
+    bool touch_active;
+    int touch_foot;
+    HMM_Vec3 touch_point;
+    float touch_weight;
 
     /* solved pose (public so the debug overlay can draw IK targets and poles) */
     HMM_Vec3 pelvis;
