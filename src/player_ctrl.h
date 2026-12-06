@@ -46,9 +46,20 @@
 #define FS_PLAYER_TRAP_CLOSING_MIN    2.50f   /* m/s closing speed */
 #define FS_PLAYER_TRAP_ENERGY_KEEP    0.15f   /* R2 trap keeps 15% (~85% kill) */
 #define FS_PLAYER_TOUCH_CUSHION       0.70f   /* standard touch keeps 70%   */
-/* Duration of the procedural foot-to-ball contact blend (s). Long enough to read
-   at 120 Hz, short enough that the foot rejoins the gait immediately. */
-#define FS_PLAYER_TOUCH_TIME          0.18f
+/* Duration of the procedural foot-to-ball contact blend (s). Short on purpose: a
+   long window spanned the gait's "passing" phase, when the two feet are closest
+   together, so the touch pulled one foot straight into the other. */
+#define FS_PLAYER_TOUCH_TIME          0.12f
+/* The contact blend only ever moves a foot inside its OWN envelope, so a touch
+   can never ask a leg to reach across the other one:
+     - the foot is chosen by the ball's side (dead-band for a ball dead ahead)
+     - the ankle target's lateral offset is clamped to that foot's side
+     - the touch is skipped when the ball is beyond that foot's reach         */
+#define FS_PLAYER_TOUCH_DEADBAND      0.08f   /* m, centreline dead-band        */
+#define FS_PLAYER_TOUCH_LATERAL_MAX   0.34f   /* m, max lateral contact offset  */
+#define FS_PLAYER_TOUCH_FWD_MIN      (-0.30f) /* m, contact band along facing   */
+#define FS_PLAYER_TOUCH_FWD_MAX       0.75f
+#define FS_PLAYER_TOUCH_REACH         0.70f   /* m, beyond this: no touch       */
 
 /* ---- kick / power gauge tuning (AGENTS.md 5.C.5) ---- */
 #define FS_PLAYER_KICK_CHARGE_MIN     0.08f   /* s hold -> power 0.0            */

@@ -104,26 +104,60 @@ static HMM_Vec3 fs_player_relative_target(const fs_player_t* p, HMM_Vec3 dir, fl
     return HMM_AddV3(p->ybot.velocity, HMM_MulV3F(dir, push));
 }
 
-/* Starts the foot-to-ball contact blend on whichever foot is nearer the ball, so
-   the kicking foot is procedurally driven onto the contact point. The ankle is
-   placed one foot-length behind the ball (towards the player) so the foot's toe
-   reaches it. */
+/* Starts the foot-to-ball contact blend.
+   The foot is chosen by the ball's SIDE, so a leg is never asked to reach across
+   the other one; the contact target is clamped into that foot's own envelope; and
+   the touch is skipped entirely when the ball is beyond that foot's own reach.
+   Before this, the blend picked the nearest foot in the plane (ambiguous exactly
+   when the feet pass each other) and inherited the ball's full lateral offset, so
+   a ball to one side dragged the far leg across the body. */
 static void fs_player_begin_contact(fs_player_t* p) {
     const HMM_Vec3 ball_flat = HMM_V3(p->ball->pos.X, 0.0f, p->ball->pos.Z);
-    const HMM_Vec3 foot0 = HMM_V3(p->ybot.feet[0].position.X, 0.0f, p->ybot.feet[0].position.Z);
-    const HMM_Vec3 foot1 = HMM_V3(p->ybot.feet[1].position.X, 0.0f, p->ybot.feet[1].position.Z);
-    const float d0 = HMM_LenV3(HMM_SubV3(ball_flat, foot0));
-    const float d1 = HMM_LenV3(HMM_SubV3(ball_flat, foot1));
-    p->touch_foot = (d0 <= d1) ? 0 : 1;
+    const HMM_Vec3 player_flat = HMM_V3(p->ybot.position.X, 0.0f, p->ybot.position.Z);
+    const HMM_Vec3 fwd = p->ybot.facing_dir;
+    const HMM_Vec3 left = HMM_V3(-fwd.Z, 0.0f, fwd.X);
+    const HMM_Vec3 rel = HMM_SubV3(ball_flat, player_flat);
+    const float forward_c = HMM_DotV3(rel, fwd);
+    const float lateral_c = HMM_DotV3(rel, left);   /* positive = the player's left */
 
-    /* step back from the ball towards the body so the toe, not the ankle, lands */
-    HMM_Vec3 back = SafeNormV3(HMM_SubV3(HMM_V3(p->ybot.position.X, 0.0f, p->ybot.position.Z),
-                                         ball_flat));
-    if (HMM_LenSqrV3(back) < 1e-8f) {
-        back = HMM_MulV3F(p->ybot.facing_dir, -1.0f);
+    /* 1) which foot: the one on the ball's side (nearest wins only dead ahead) */
+    if (lateral_c > FS_PLAYER_TOUCH_DEADBAND) {
+        p->touch_foot = 0;                          /* ball on the left  -> left foot  */
+    } else if (lateral_c < -FS_PLAYER_TOUCH_DEADBAND) {
+        p->touch_foot = 1;                          /* ball on the right -> right foot */
+    } else {
+        const HMM_Vec3 foot0 = HMM_V3(p->ybot.feet[0].position.X, 0.0f,
+                                      p->ybot.feet[0].position.Z);
+        const HMM_Vec3 foot1 = HMM_V3(p->ybot.feet[1].position.X, 0.0f,
+                                      p->ybot.feet[1].position.Z);
+        p->touch_foot = (HMM_LenV3(HMM_SubV3(ball_flat, foot0)) <=
+                         HMM_LenV3(HMM_SubV3(ball_flat, foot1))) ? 0 : 1;
     }
-    const HMM_Vec3 ankle = HMM_AddV3(ball_flat, HMM_MulV3F(back, FS_YBOT_FOOT_LENGTH * 0.75f));
-    p->touch_point = HMM_V3(ankle.X, FS_YBOT_ANKLE_HEIGHT, ankle.Z);
+    const float side = (p->touch_foot == 0) ? 1.0f : -1.0f;
+
+    /* 2) out of that foot's reach: no touch this stride (no cross-body lunge) */
+    const HMM_Vec3 hip_flat = HMM_AddV3(player_flat,
+                                        HMM_MulV3F(left, FS_YBOT_HIP_HALF_WIDTH * side));
+    if (HMM_LenV3(HMM_SubV3(ball_flat, hip_flat)) > FS_PLAYER_TOUCH_REACH) {
+        p->touch_timer = 0.0f;
+        return;
+    }
+
+    /* 3) clamp the contact point into this foot's own envelope */
+    const float lat_clamped = (side > 0.0f)
+                            ? ClampF(lateral_c, 0.02f, FS_PLAYER_TOUCH_LATERAL_MAX)
+                            : ClampF(lateral_c, -FS_PLAYER_TOUCH_LATERAL_MAX, -0.02f);
+    const float fwd_clamped = ClampF(forward_c, FS_PLAYER_TOUCH_FWD_MIN,
+                                     FS_PLAYER_TOUCH_FWD_MAX);
+    HMM_Vec3 point = HMM_AddV3(player_flat,
+                               HMM_AddV3(HMM_MulV3F(fwd, fwd_clamped),
+                                         HMM_MulV3F(left, lat_clamped)));
+    /* step the ankle one toe-length back towards the body so the toe lands on it */
+    const HMM_Vec3 to_body = SafeNormV3(HMM_SubV3(player_flat, point));
+    if (HMM_LenSqrV3(to_body) > 1e-8f) {
+        point = HMM_AddV3(point, HMM_MulV3F(to_body, FS_YBOT_FOOT_LENGTH * 0.5f));
+    }
+    p->touch_point = HMM_V3(point.X, FS_YBOT_ANKLE_HEIGHT, point.Z);
     p->touch_timer = FS_PLAYER_TOUCH_TIME;
 }
 
@@ -1080,6 +1114,65 @@ int player_ctrl_selftest(void) {
                      "an out-of-range kick is not attempted at all (no swing, no launch)");
         player_check(&ctx, near_kick.launched && (near_kick.kick_frames > 0),
                      "the same kick lands when the ball is at the feet");
+    }
+
+    /* 15) dribbling must never cross or overlap the feet. The contact blend picks
+           the foot on the ball's side, clamps the target into that foot's own
+           envelope and skips the touch when the ball is out of its reach -- so a
+           touch can never ask a leg to reach across the other one. (The feet may
+           still close up while pivoting on a planted foot during a hard turn:
+           that is the gait's turn, not the touch, so it is not asserted here.) */
+    {
+        const fs_ball_params_t kparams = physics_ball_default_params();
+        const float stick[3][2] = { { 1.00f, 0.00f },   /* straight dribble      */
+                                    { 0.60f, 0.80f },   /* R2 diagonal strafe    */
+                                    { 0.20f, 1.00f } }; /* R2 lateral strafe     */
+        int frames = 0;
+        int crossed = 0;
+        int crossed_touch = 0;
+        int touch_frames = 0;
+        float min_sep = 1e9f;
+        float max_lat = 0.0f;
+        for (int s = 0; s < 3; s++) {
+            physics_ball_reset(&ball, HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f));
+            player_init(&player, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f, &ball);
+            memset(&cmd, 0, sizeof(cmd));
+            cmd.move_x = stick[s][0];
+            cmd.move_y = stick[s][1];
+            cmd.close_control = true;
+            for (int i = 0; i < 600; i++) {
+                player_update(&player, &cmd, dt, ball.pos);
+                physics_ball_step(&ball, &kparams, dt);
+                const HMM_Vec3 a0 = player.ybot.ankle[0];
+                const HMM_Vec3 a1 = player.ybot.ankle[1];
+                min_sep = fminf(min_sep, HMM_LenV3(HMM_SubV3(a0, a1)));
+                const HMM_Vec3 l = HMM_V3(-player.ybot.facing_dir.Z, 0.0f,
+                                          player.ybot.facing_dir.X);
+                const float lat0 = HMM_DotV3(HMM_SubV3(a0, player.ybot.position), l);
+                const float lat1 = HMM_DotV3(HMM_SubV3(a1, player.ybot.position), l);
+                const bool is_crossed = (lat0 < -0.03f) || (lat1 > 0.03f);
+                crossed += is_crossed ? 1 : 0;
+                if (player.touch_timer > 0.0f) {
+                    touch_frames++;
+                    crossed_touch += is_crossed ? 1 : 0;
+                    max_lat = fmaxf(max_lat, fabsf(HMM_DotV3(
+                        HMM_SubV3(player.touch_point, player.ybot.position), l)));
+                }
+                frames++;
+            }
+        }
+        snprintf(detail, sizeof(detail),
+                 "dribble feet: min separation %.3f m, %d/%d crossed (%d during %d touch "
+                 "frames), max contact lateral %.3f m",
+                 (double)min_sep, crossed, frames, crossed_touch, touch_frames,
+                 (double)max_lat);
+        printf("     %s\n", detail);
+        player_check(&ctx, min_sep > 0.10f,
+                     "dribbling never overlaps the feet (capsules stay apart)");
+        player_check(&ctx, crossed_touch == 0,
+                     "a contact blend never crosses a foot over the other one");
+        player_check(&ctx, max_lat <= (FS_PLAYER_TOUCH_LATERAL_MAX + 1e-3f),
+                     "the contact target stays inside the foot's own envelope");
     }
 
     printf("    %d checks, %d failures\n", ctx.checks, ctx.failures);

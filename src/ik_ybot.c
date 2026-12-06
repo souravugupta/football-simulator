@@ -311,20 +311,30 @@ static void fs_ybot_limit_foothold(fs_ybot_t* bot, fs_ybot_foot_t* foot,
 
 /*
    Foot-to-ball contact blend (Milestone 4). During a dribble touch or a trap the
-   kicking foot is driven onto the ball: the ankle target is blended towards the
-   contact point so the foot visibly meets the ball. The reach clamp in
-   ybot_solve_pose() still applies afterwards, so every bone stays exactly one
-   mesh length long even when the ball is at the edge of the leg's reach.
+   touching foot is driven onto the ball. The blend writes only to foot_target[]
+   (the pose target), never to feet[i].position (the gait's foothold), and the
+   result is clamped so the foot never crosses the body's centreline: a touch can
+   ask for the ball, it cannot ask the leg to reach across the other one.
 */
 static void fs_ybot_blend_contact(fs_ybot_t* bot, int i) {
+    bot->foot_target[i] = bot->feet[i].position;   /* start from the gait target */
     if (!bot->touch_active || (i != bot->touch_foot) || (bot->touch_weight <= 0.0f)) {
         return;
     }
     const float w = ClampF(bot->touch_weight, 0.0f, 1.0f);
-    fs_ybot_foot_t* foot = &bot->feet[i];
-    foot->position.X = LerpF(foot->position.X, bot->touch_point.X, w);
-    foot->position.Y = LerpF(foot->position.Y, bot->touch_point.Y, w);
-    foot->position.Z = LerpF(foot->position.Z, bot->touch_point.Z, w);
+    HMM_Vec3 target = bot->foot_target[i];
+    target.X = LerpF(target.X, bot->touch_point.X, w);
+    target.Y = LerpF(target.Y, bot->touch_point.Y, w);
+    target.Z = LerpF(target.Z, bot->touch_point.Z, w);
+
+    /* keep the ankle on its own side of the body centreline */
+    const HMM_Vec3 left = fs_left_from_yaw(bot->facing_yaw);
+    const float side = (i == 0) ? 1.0f : -1.0f;
+    const float lateral = HMM_DotV3(HMM_SubV3(target, bot->position), left);
+    if ((lateral * side) < 0.0f) {
+        target = HMM_SubV3(target, HMM_MulV3F(left, lateral));   /* project back to the line */
+    }
+    bot->foot_target[i] = target;
 }
 
 /*
@@ -337,7 +347,7 @@ static void fs_ybot_apply_kick_pose(fs_ybot_t* bot, int i) {
     if (!bot->kick_active) {
         return;
     }
-    bot->feet[i].position = (i == bot->kick_foot) ? bot->kick_point : bot->kick_plant;
+    bot->foot_target[i] = (i == bot->kick_foot) ? bot->kick_point : bot->kick_plant;
 }
 
 static void ybot_update_gait(fs_ybot_t* bot, float dt) {
@@ -486,23 +496,27 @@ static void ybot_solve_pose(fs_ybot_t* bot, HMM_Vec3 look_target, float dt) {
            target rises with its trail. This buys exactly the horizontal reach
            the leg needs at the end of stance, which is what keeps the shin from
            being clamped straight. */
+        const HMM_Vec3 target = bot->foot_target[i];
+        /* a kick pose or an active contact blend authors the ankle height itself;
+           the gait's toe-off roll floor on top of it lifted posed feet off the
+           ground (and off the ball) */
+        const bool posed = bot->kick_active ||
+                           (bot->touch_active && (i == bot->touch_foot) &&
+                            (bot->touch_weight > 0.0f));
         float ankle_y = FS_YBOT_ANKLE_HEIGHT;
-        if (bot->kick_active) {
-            /* the kick pose sets the ankle heights itself; applying the gait's
-               toe-off roll floor on top lifted the striking and plant feet off
-               the ground mid-kick */
-            ankle_y = bot->feet[i].position.Y;
+        if (posed) {
+            ankle_y = target.Y;
         } else {
             const HMM_Vec3 flat_hip = HMM_V3(bot->hip[i].X, 0.0f, bot->hip[i].Z);
-            const HMM_Vec3 flat_foot = HMM_V3(bot->feet[i].position.X, 0.0f, bot->feet[i].position.Z);
+            const HMM_Vec3 flat_foot = HMM_V3(target.X, 0.0f, target.Z);
             const float trail = HMM_LenV3(HMM_SubV3(flat_hip, flat_foot));
             const float roll = ClampF(trail / fs_ybot_stance_trail_reference(bot), 0.0f, 1.4f);
             const float roll_lift = FS_YBOT_TOE_OFF_LIFT * roll * roll;
             /* applied as a floor so it also covers the early swing (otherwise the
                required reach spiked at the instant the foot left the ground) */
-            ankle_y = fmaxf(bot->feet[i].position.Y, FS_YBOT_ANKLE_HEIGHT + roll_lift);
+            ankle_y = fmaxf(target.Y, FS_YBOT_ANKLE_HEIGHT + roll_lift);
         }
-        HMM_Vec3 ankle = HMM_V3(bot->feet[i].position.X, ankle_y, bot->feet[i].position.Z);
+        HMM_Vec3 ankle = HMM_V3(target.X, ankle_y, target.Z);
         const HMM_Vec3 hip_to_ankle = HMM_SubV3(ankle, bot->hip[i]);
         const float requested_reach = HMM_LenV3(hip_to_ankle);
         if (requested_reach > max_reach) {
@@ -651,6 +665,7 @@ void ybot_init(fs_ybot_t* bot, HMM_Vec3 position, float facing_yaw) {
         bot->feet[i].position = HMM_V3(stand.X, FS_YBOT_ANKLE_HEIGHT, stand.Z);
         bot->feet[i].swing_from = bot->feet[i].position;
         bot->feet[i].swing_to = bot->feet[i].position;
+        bot->foot_target[i] = bot->feet[i].position;
     }
     /* solve immediately so the first rendered frame is already correct */
     ybot_solve_pose(bot, HMM_AddV3(bot->position, HMM_MulV3F(bot->facing_dir, 5.0f)), 0.0f);

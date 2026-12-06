@@ -164,6 +164,13 @@ typedef struct fs_ybot_t {
     float lean_pitch;           /* forward pitch under acceleration */
     fs_ybot_foot_t feet[2];     /* 0 = left, 1 = right */
 
+    /* IK/display ankle targets. These start as feet[i].position (the gait's own
+       foothold) and are then modified by the foot-to-ball contact blend and the
+       kick pose. Keeping them separate means a touch can never permanently
+       displace the gait's foothold state, which previously left a foot stranded
+       on the wrong side of the body after the touch ended. */
+    HMM_Vec3 foot_target[2];
+
     /* smoothed head aim */
     HMM_Vec3 look_direction;
 
