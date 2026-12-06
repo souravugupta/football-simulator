@@ -29,8 +29,8 @@
 
 /* ---- control radius tuning (AGENTS.md 5.C.2, 5.C.4) ---- */
 #define FS_PLAYER_CONTROL_RADIUS      0.85f   /* m: ball is "at the feet" */
-#define FS_PLAYER_DRIBBLE_GAP         0.45f   /* m: dribble setpoint ahead of the player */
-#define FS_PLAYER_CLOSE_GAP           0.35f   /* m: shorter R2 close-control setpoint */
+#define FS_PLAYER_DRIBBLE_GAP         0.34f   /* m: dribble setpoint ahead of the player */
+#define FS_PLAYER_CLOSE_GAP           0.30f   /* m: shorter R2 close-control setpoint */
 #define FS_PLAYER_DRIBBLE_CYCLE       0.36f   /* s: nominal stride period the tap corrects over */
 #define FS_PLAYER_DRIBBLE_COOLDOWN    0.25f   /* s: min time between taps   */
 #define FS_PLAYER_KNOCK_ON_DIST       3.25f   /* m: knock-on kick distance   */
@@ -54,12 +54,17 @@
    can never ask a leg to reach across the other one:
      - the foot is chosen by the ball's side (dead-band for a ball dead ahead)
      - the ankle target's lateral offset is clamped to that foot's side
-     - the touch is skipped when the ball is beyond that foot's reach         */
+     - the target is stored body-relative, so a deferred impulse still lands on
+       the ball the player is actually standing next to                           */
 #define FS_PLAYER_TOUCH_DEADBAND      0.08f   /* m, centreline dead-band        */
 #define FS_PLAYER_TOUCH_LATERAL_MAX   0.34f   /* m, max lateral contact offset  */
-#define FS_PLAYER_TOUCH_FWD_MIN      (-0.30f) /* m, contact band along facing   */
+#define FS_PLAYER_TOUCH_FWD_MIN      (-0.55f) /* m, contact band along facing (a ball
+                                                 that slipped behind is recoverable) */
 #define FS_PLAYER_TOUCH_FWD_MAX       0.75f
-#define FS_PLAYER_TOUCH_REACH         0.70f   /* m, beyond this: no touch       */
+/* The dribble impulse is applied only after the foot has had time to arrive, so
+   the toe must have swept through the ball (radius 0.11 + margin). Asserted by the
+   self test as "the foot actually reaches the ball". */
+#define FS_PLAYER_TOUCH_CONTACT       0.16f   /* m, toe-to-ball for a push      */
 
 /* ---- kick / power gauge tuning (AGENTS.md 5.C.5) ---- */
 #define FS_PLAYER_KICK_CHARGE_MIN     0.08f   /* s hold -> power 0.0            */
@@ -67,6 +72,9 @@
 #define FS_PLAYER_KICK_TIME           0.30f   /* s: whole kick animation        */
 #define FS_PLAYER_KICK_STRIKE_PHASE   0.45f   /* animation phase at first contact */
 #define FS_PLAYER_KICK_RADIUS         1.25f   /* m: the ball must be this close  */
+#define FS_PLAYER_KICK_REACH          0.60f   /* m: ... and this close to the chosen
+                                                 foot's own hip, or no kick is
+                                                 attempted at all (no crossed leg) */
 #define FS_PLAYER_POWER_RING_RADIUS   0.62f   /* m: power gauge ring around the feet */
 #define FS_PLAYER_AIM_LINE_LENGTH     7.0f    /* m: base length of the aim indicator */
 #define FS_PLAYER_AIM_FADE_TIME       0.45f   /* s: how long the aim line lingers    */
@@ -134,6 +142,7 @@ typedef struct fs_player_t {
     float       dribble_cooldown; /* s remaining before the next tap */
     float       dribble_dir_x;    /* aim direction of the last tap   */
     float       dribble_dir_z;
+    bool        tap_pending;      /* impulse waiting for the foot to arrive */
 
     /* knock-on */
     float       knock_on_timer;   /* s remaining before knock-on fires */
@@ -154,7 +163,9 @@ typedef struct fs_player_t {
     /* foot-to-ball contact blend (drives the kicking foot onto the ball) */
     int         touch_foot;       /* 0 = left, 1 = right */
     float       touch_timer;      /* s remaining in the contact window */
-    HMM_Vec3    touch_point;      /* ankle target where the foot meets the ball */
+    HMM_Vec3    touch_point;      /* ankle target where the foot meets the ball,
+                                     stored BODY-RELATIVE so the deferred impulse
+                                     lands on the ball the player is actually at */
 
     /* ---- Milestone 5: kick charging, power gauge and the kick animation ---- */
     fs_kick_kind_t charge_kind;   /* button being charged (FS_KICK_NONE = idle) */

@@ -356,9 +356,9 @@ static void app_queue_player_debug(const fs_player_t* p) {
                             p->ball->pos, link);
     }
 
-    /* the procedural contact point while a touch is playing */
+    /* the procedural contact point while a touch is playing (stored body-relative) */
     if (p->touch_timer > 0.0f) {
-        renderer_debug_marker(p->touch_point, 0.14f, red);
+        renderer_debug_marker(HMM_AddV3(p->ybot.position, p->touch_point), 0.14f, red);
     }
 }
 
