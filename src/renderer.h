@@ -50,7 +50,9 @@ typedef struct fs_ball_render_t {
 typedef struct fs_frame_desc_t {
     HMM_Mat4 view_proj;         /* broadcast camera */
     HMM_Vec3 cam_pos;
-    bool     debug_overlay;
+    bool     debug_overlay;     /* the developer overlay (Tab / Select) */
+    bool     show_feedback;     /* always-on gameplay feedback (M5: power gauge,
+                                   aim indicator); drawn from the same line batch */
     fs_ball_render_t ball;
     fs_rig_render_t rig;        /* the procedural Y-Bot pose for this frame */
 } fs_frame_desc_t;
@@ -61,7 +63,9 @@ void renderer_shutdown(void);
 /*
     Renders one frame: shadow pass (pitch + goals + ball), then the swapchain
     pass. Debug primitives queued with renderer_debug_*() before this call are
-    uploaded, drawn when `debug_overlay` is true, and cleared either way.
+    uploaded, drawn when `debug_overlay` or `show_feedback` is true, and cleared
+    either way (the caller queues gameplay feedback such as the power gauge
+    unconditionally, so it stays visible with the overlay off).
 */
 void renderer_draw(const fs_frame_desc_t* frame);
 

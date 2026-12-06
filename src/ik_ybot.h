@@ -127,6 +127,16 @@ typedef struct fs_ybot_cmd_t {
     int touch_foot;             /* 0 = left, 1 = right */
     HMM_Vec3 touch_point;       /* ankle target where the foot meets the ball */
     float touch_weight;         /* 0..1 blend amount */
+
+    /* Optional kick pose override (Milestone 5). While `kick_active`, the
+       kicking foot is placed at `kick_point` (sweeping through the ball during a
+       strike), the other foot plants at `kick_plant` beside the ball, and the
+       torso counter-leans by `kick_lean` radians. */
+    bool kick_active;
+    int kick_foot;              /* 0 = left, 1 = right */
+    HMM_Vec3 kick_point;        /* kicking foot ankle target */
+    HMM_Vec3 kick_plant;        /* plant foot ankle target */
+    float kick_lean;            /* rad, torso counter-lean away from the ball */
 } fs_ybot_cmd_t;
 
 typedef struct fs_ybot_foot_t {
@@ -161,6 +171,13 @@ typedef struct fs_ybot_t {
     int touch_foot;
     HMM_Vec3 touch_point;
     float touch_weight;
+
+    /* kick pose override (Milestone 5), copied from the command each step */
+    bool kick_active;
+    int kick_foot;
+    HMM_Vec3 kick_point;
+    HMM_Vec3 kick_plant;
+    float kick_lean;
 
     /* solved pose (public so the debug overlay can draw IK targets and poles) */
     HMM_Vec3 pelvis;

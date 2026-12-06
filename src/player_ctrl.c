@@ -26,6 +26,48 @@ static HMM_Vec3 fs_player_to_ball_flat(const fs_player_t* p) {
 }
 
 /*---------------------------------------------------------------------------
+  kick archetypes (AGENTS.md 5.C.5)
+
+  Each profile pins the launch speed band, the elevation band, the flight spin
+  and the maximum curl. Elevations are radians (3 deg = 0.0524, 22 deg = 0.384).
+---------------------------------------------------------------------------*/
+
+const fs_kick_profile_t FS_KICK_PROFILES[FS_KICK_KIND_COUNT] = {
+    /* name            speed_min speed_max  elev_min elev_max elev_mode       spin_top spin_side_max */
+    [FS_KICK_NONE]    = { "none",         0.0f,  0.0f, 0.0000f, 0.0000f, FS_ELEV_POWER,    0.0f,   0.0f },
+    [FS_KICK_PASS]    = { "ground pass", 10.0f, 24.0f, 0.0000f, 0.0524f, FS_ELEV_POWER,   25.0f,   0.0f },
+    [FS_KICK_THROUGH] = { "through ball", 9.0f, 18.0f, 0.0349f, 0.0873f, FS_ELEV_POWER,  -70.0f,   0.0f },
+    [FS_KICK_CROSS]   = { "cross",       12.0f, 24.0f, 0.3142f, 0.5585f, FS_ELEV_POWER,   15.0f, 120.0f },
+    [FS_KICK_SHOT]    = { "shot",        16.0f, 33.0f, 0.0349f, 0.3840f, FS_ELEV_DEFLECT, 20.0f,   0.0f },
+    [FS_KICK_FINESSE] = { "finesse shot",12.0f, 26.0f, 0.1047f, 0.3142f, FS_ELEV_DEFLECT, 10.0f, 110.0f },
+};
+
+const char* player_kick_name(fs_kick_kind_t kind) {
+    if (((int)kind < 0) || (kind >= FS_KICK_KIND_COUNT)) {
+        return "none";
+    }
+    return FS_KICK_PROFILES[kind].name;
+}
+
+/* Which archetype the currently held buttons map to (the shoot button becomes a
+   finesse shot only if R2 is also held, which is decided at release). */
+static fs_kick_kind_t fs_player_kick_button(const fs_player_cmd_t* cmd) {
+    if (cmd->shoot) {
+        return FS_KICK_SHOT;
+    }
+    if (cmd->pass) {
+        return FS_KICK_PASS;
+    }
+    if (cmd->through_ball) {
+        return FS_KICK_THROUGH;
+    }
+    if (cmd->cross_loft) {
+        return FS_KICK_CROSS;
+    }
+    return FS_KICK_NONE;
+}
+
+/*---------------------------------------------------------------------------
   player_init
 ---------------------------------------------------------------------------*/
 
@@ -172,6 +214,120 @@ static void fs_player_first_touch(fs_player_t* p, const fs_player_cmd_t* cmd) {
 }
 
 /*---------------------------------------------------------------------------
+  kicking (Milestone 5)
+---------------------------------------------------------------------------*/
+
+/* Aim direction: strictly the left stick, falling back to the player's facing
+   when the stick is centred (AGENTS.md 5.C.5). */
+static HMM_Vec3 fs_player_aim_dir(const fs_player_t* p, const fs_player_cmd_t* cmd) {
+    const HMM_Vec3 stick = HMM_V3(cmd->move_x, 0.0f, cmd->move_y);
+    if (HMM_LenSqrV3(stick) < 1e-8f) {
+        return p->ybot.facing_dir;
+    }
+    return SafeNormV3(stick);
+}
+
+/* Launch elevation for an archetype. A single stick cannot express "deflection
+   along/against the shot axis" (the stick *is* the azimuth), so a driven shot
+   lifts with the charge *and* the stick's deflection amount: a full-power strike
+   with the stick pushed hard rises into the top corner, a short charge with a
+   light stick stays a daisy-cutter. */
+static float fs_player_kick_elevation(fs_kick_kind_t kind, float power, float deflection) {
+    const fs_kick_profile_t* prof = &FS_KICK_PROFILES[kind];
+    float t = ClampF(power, 0.0f, 1.0f);
+    if (prof->elev_mode == FS_ELEV_DEFLECT) {
+        t = ClampF((0.5f * ClampF(power, 0.0f, 1.0f)) +
+                   (0.5f * ClampF(deflection, 0.0f, 1.0f)), 0.0f, 1.0f);
+    }
+    /* a half-charged strike is flatter than a full one (AGENTS.md 5.C.5) */
+    return LerpF(prof->elev_min, prof->elev_max, t) *
+           (0.75f + (0.25f * ClampF(power, 0.0f, 1.0f)));
+}
+
+/* Starts a kick animation. The ball is only struck at
+   FS_PLAYER_KICK_STRIKE_PHASE, so the foot arrives at the ball exactly when the
+   impulse is applied (plant foot down, foot swept through). */
+static void fs_player_start_kick(fs_player_t* p, fs_kick_kind_t kind,
+                                 HMM_Vec3 aim, float power, float deflect, float curl) {
+    const HMM_Vec3 ball_flat = HMM_V3(p->ball->pos.X, 0.0f, p->ball->pos.Z);
+    const HMM_Vec3 f0 = HMM_V3(p->ybot.feet[0].position.X, 0.0f, p->ybot.feet[0].position.Z);
+    const HMM_Vec3 f1 = HMM_V3(p->ybot.feet[1].position.X, 0.0f, p->ybot.feet[1].position.Z);
+
+    p->kick_kind = kind;
+    p->kick_timer = 0.0f;
+    p->kick_struck = false;
+    p->last_kick_kind = kind;
+    p->kick_aim = aim;
+    p->kick_power = power;
+    p->kick_deflect = deflect;
+    p->curl = curl;
+    p->aim = aim;
+    p->aim_fade = FS_PLAYER_AIM_FADE_TIME;
+    /* the foot nearest the ball strikes; the other one plants beside it */
+    p->kick_foot = (HMM_LenV3(HMM_SubV3(ball_flat, f0)) <=
+                    HMM_LenV3(HMM_SubV3(ball_flat, f1))) ? 0 : 1;
+    /* counter-lean the torso away from the striking leg */
+    p->kick_lean = ((p->kick_foot == 0) ? -0.10f : 0.10f);
+    p->kicks_taken++;
+}
+
+/* Applies the kick impulse at the strike instant. */
+static void fs_player_kick_strike(fs_player_t* p) {
+    const fs_kick_profile_t* prof = &FS_KICK_PROFILES[p->kick_kind];
+    const HMM_Vec3 ball_flat = HMM_V3(p->ball->pos.X, 0.0f, p->ball->pos.Z);
+    const HMM_Vec3 player_flat = HMM_V3(p->ybot.position.X, 0.0f, p->ybot.position.Z);
+    p->last_kick_launched = false;
+    if (HMM_LenV3(HMM_SubV3(ball_flat, player_flat)) > FS_PLAYER_KICK_RADIUS) {
+        return;   /* the ball rolled away: the kick whiffs */
+    }
+    const float speed = LerpF(prof->speed_min, prof->speed_max,
+                              ClampF(p->kick_power, 0.0f, 1.0f));
+    const float elev = fs_player_kick_elevation(p->kick_kind, p->kick_power, p->kick_deflect);
+    const float spin_side = prof->spin_side_max * ClampF(p->curl, -1.0f, 1.0f);
+    const HMM_Vec3 from = p->ball->pos;
+    physics_ball_launch(p->ball, from, HMM_AddV3(from, p->kick_aim),
+                        speed, elev, prof->spin_top, spin_side);
+    p->last_kick_launched = true;
+    p->last_kick_speed = speed;
+    p->last_kick_elevation = elev;
+    p->last_kick_topspin = prof->spin_top;
+    p->last_kick_sidespin = spin_side;
+}
+
+/* Foot targets for the kick animation: the striking foot swings back, drives
+   through the ball and follows through along the aim, while the other foot
+   plants beside the ball for balance (AGENTS.md 5.B / 5.C.5). */
+static void fs_player_kick_targets(const fs_player_t* p, HMM_Vec3* out_kick,
+                                   HMM_Vec3* out_plant) {
+    const float ph = ClampF(p->kick_timer / FS_PLAYER_KICK_TIME, 0.0f, 1.0f);
+    const HMM_Vec3 ball_flat = HMM_V3(p->ball->pos.X, 0.0f, p->ball->pos.Z);
+    const HMM_Vec3 aim = p->kick_aim;
+    const HMM_Vec3 left = HMM_V3(-aim.Z, 0.0f, aim.X);
+    const float strike = FS_PLAYER_KICK_STRIKE_PHASE;
+
+    float offset;
+    if (ph < 0.30f) {
+        offset = LerpF(-0.15f, -0.50f, SmoothStepF(ph / 0.30f));            /* wind up */
+    } else if (ph < strike) {
+        offset = LerpF(-0.50f, -0.15f,
+                       SmoothStepF((ph - 0.30f) / (strike - 0.30f)));       /* drive in */
+    } else {
+        offset = LerpF(-0.15f, 0.20f,
+                       SmoothStepF((ph - strike) / (1.0f - strike)));       /* follow through */
+    }
+    const float lift = 0.06f * sinf(FS_PI * ph);
+    *out_kick = HMM_AddV3(ball_flat, HMM_MulV3F(aim, offset));
+    out_kick->Y = FS_YBOT_ANKLE_HEIGHT + lift;
+
+    /* plant foot: the other foot, beside the ball, on its own side of the aim */
+    const float plant_side = (p->kick_foot == 0) ? -1.0f : 1.0f;
+    const HMM_Vec3 plant = HMM_AddV3(ball_flat,
+                                     HMM_AddV3(HMM_MulV3F(left, plant_side * FS_PLAYER_PLANT_OFFSET),
+                                               HMM_MulV3F(aim, -0.10f)));
+    *out_plant = HMM_V3(plant.X, FS_YBOT_ANKLE_HEIGHT, plant.Z);
+}
+
+/*---------------------------------------------------------------------------
   player_update
 ---------------------------------------------------------------------------*/
 
@@ -185,6 +341,71 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
         player->trapping = false;
     }
     player->r1_press_timer += dt;
+    player->aim_fade = fmaxf(0.0f, player->aim_fade - dt);
+
+    /* --- kick charging, power gauge and the kick animation (Milestone 5) ---
+       Holding any kick button fills the gauge over 0.08..0.75 s. The azimuth is
+       taken strictly from the left stick at release, and the wind-up's lateral
+       stick deflection is averaged into the curl that bends crosses and finesse
+       shots. The ball is not touched until the animation reaches the strike
+       phase, so the foot lands on it exactly when the impulse is applied. */
+    const fs_kick_kind_t held_kind = fs_player_kick_button(cmd);
+    if (player->kick_kind == FS_KICK_NONE) {
+        if (held_kind != FS_KICK_NONE) {
+            if (player->charge_kind == FS_KICK_NONE) {
+                player->charge_kind = held_kind;   /* the first button held wins */
+                player->charge_time = 0.0f;
+                player->curl_sum = 0.0f;
+                player->curl_time = 0.0f;
+                /* the facing when the wind-up began is the reference the curl is
+                   measured against (the body turns as the aim moves) */
+                player->charge_ref = player->ybot.facing_dir;
+            }
+            player->charge_time += dt;
+            player->power = ClampF((player->charge_time - FS_PLAYER_KICK_CHARGE_MIN) /
+                                   (FS_PLAYER_KICK_CHARGE_MAX - FS_PLAYER_KICK_CHARGE_MIN),
+                                   0.0f, 1.0f);
+            const HMM_Vec3 stick = HMM_V3(cmd->move_x, 0.0f, cmd->move_y);
+            if (HMM_LenSqrV3(stick) > 1e-4f) {
+                const HMM_Vec3 left = HMM_V3(-player->charge_ref.Z, 0.0f,
+                                             player->charge_ref.X);
+                player->curl_sum += HMM_DotV3(SafeNormV3(stick), left) * dt;
+                player->curl_time += dt;
+            }
+            player->aim = fs_player_aim_dir(player, cmd);
+        } else if (player->charge_kind != FS_KICK_NONE) {
+            /* released: fire along the aim captured at release */
+            const HMM_Vec3 aim = fs_player_aim_dir(player, cmd);
+            const float curl = (player->curl_time > 1e-3f)
+                             ? ClampF(player->curl_sum / player->curl_time, -1.0f, 1.0f)
+                             : 0.0f;
+            const HMM_Vec3 stick = HMM_V3(cmd->move_x, 0.0f, cmd->move_y);
+            const float deflect = ClampF(sqrtf(HMM_LenSqrV3(stick)), 0.0f, 1.0f);
+            fs_kick_kind_t kind = player->charge_kind;
+            if ((kind == FS_KICK_SHOT) && cmd->close_control) {
+                kind = FS_KICK_FINESSE;   /* R2 held through the shot */
+            }
+            fs_player_start_kick(player, kind, aim, player->power, deflect, curl);
+            player->charge_kind = FS_KICK_NONE;
+            player->charge_time = 0.0f;
+            player->power = 0.0f;
+            player->curl_sum = 0.0f;
+            player->curl_time = 0.0f;
+        }
+    }
+    if (player->kick_kind != FS_KICK_NONE) {
+        player->kick_timer += dt;
+        if (!player->kick_struck &&
+            ((player->kick_timer / FS_PLAYER_KICK_TIME) >= FS_PLAYER_KICK_STRIKE_PHASE)) {
+            fs_player_kick_strike(player);
+            player->kick_struck = true;
+        }
+        if (player->kick_timer >= FS_PLAYER_KICK_TIME) {
+            player->kick_kind = FS_KICK_NONE;
+            player->kick_lean = 0.0f;
+        }
+    }
+    const bool kicking = (player->kick_kind != FS_KICK_NONE);
 
     /* --- ball relative to player --- */
     const HMM_Vec3 to_ball = fs_player_to_ball_flat(player);
@@ -222,7 +443,7 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
     const bool ball_in_reach = ball_dist < FS_PLAYER_TRAP_REACH;
     const bool ball_arriving = ball_in_reach && !player->ball_in_reach;
     if (ball_incoming && ball_arriving &&
-        (relative_closing > FS_PLAYER_TRAP_CLOSING_MIN) && !player->trapping) {
+        (relative_closing > FS_PLAYER_TRAP_CLOSING_MIN) && !player->trapping && !kicking) {
         fs_player_first_touch(player, cmd);
     }
     player->ball_in_reach = ball_in_reach;
@@ -243,7 +464,7 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
         const float ball_speed_along = HMM_DotV3(player->ball->vel, run_dir);
         ball_falling_behind = ball_speed_along < (player->ybot.speed - 0.10f);
     }
-    if (ball_in_control && !player->trapping &&
+    if (ball_in_control && !player->trapping && !kicking &&
         (footfall_happened || ball_falling_behind) &&
         player->dribble_cooldown <= 0.0f) {
         fs_player_dribble_tap(player, cmd);
@@ -260,6 +481,21 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
     ybot_cmd.touch_active = (player->touch_timer > 0.0f);
     ybot_cmd.touch_foot = player->touch_foot;
     ybot_cmd.touch_point = player->touch_point;
+    /* kick pose override: the striking foot sweeps through the ball while the
+       other foot plants beside it */
+    ybot_cmd.kick_active = false;
+    ybot_cmd.kick_foot = player->kick_foot;
+    ybot_cmd.kick_point = HMM_V3(0.0f, 0.0f, 0.0f);
+    ybot_cmd.kick_plant = HMM_V3(0.0f, 0.0f, 0.0f);
+    ybot_cmd.kick_lean = player->kick_lean;
+    if (kicking) {
+        HMM_Vec3 kick_point;
+        HMM_Vec3 kick_plant;
+        fs_player_kick_targets(player, &kick_point, &kick_plant);
+        ybot_cmd.kick_active = true;
+        ybot_cmd.kick_point = kick_point;
+        ybot_cmd.kick_plant = kick_plant;
+    }
     /* ramp the blend in and out across the contact window so the foot eases onto
        the ball instead of snapping to it */
     ybot_cmd.touch_weight = 0.0f;
@@ -295,6 +531,109 @@ static void player_check(fs_player_check_ctx_t* ctx, bool ok, const char* desc) 
     } else {
         printf("  [ ok   ] %s\n", desc);
     }
+}
+
+/*---------------------------------------------------------------------------
+  kick self-test harness
+---------------------------------------------------------------------------*/
+
+/* Everything the M5 checks need, captured at the instant the ball is struck. */
+typedef struct fs_kick_probe_t {
+    bool     launched;
+    float    strike_delay;      /* s from release to the strike      */
+    float    speed;             /* m/s at launch                     */
+    HMM_Vec3 velocity;          /* ball velocity right after strike  */
+    HMM_Vec3 aim;               /* azimuth used                      */
+    float    elevation;         /* rad                               */
+    float    topspin;           /* rad/s                             */
+    float    sidespin;          /* rad/s                             */
+    float    plant_dist;        /* m, plant foot to ball (minimum)   */
+    float    foot_dist;         /* m, kicking foot to ball (minimum) */
+    float    worst_bone_error;  /* m                                 */
+    float    max_lean;          /* rad                               */
+    float    power_at_release;  /* 0..1                              */
+} fs_kick_probe_t;
+
+/* Runs one scripted kick: hold `button` for `hold_time`, release, then play the
+   animation out while watching the strike and the pose. */
+static fs_kick_probe_t fs_player_probe_kick(fs_ball_t* ball, fs_player_t* player,
+                                            fs_kick_kind_t button, float hold_time,
+                                            float stick_x, float stick_y, bool close_control,
+                                            HMM_Vec3 ball_pos) {
+    fs_kick_probe_t probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.plant_dist = 1e9f;
+    probe.foot_dist = 1e9f;
+    const float dt = 1.0f / 120.0f;
+    const fs_ball_params_t params = physics_ball_default_params();
+
+    physics_ball_reset(ball, ball_pos);
+    player_init(player, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f, ball);
+
+    fs_player_cmd_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.move_x = stick_x;
+    cmd.move_y = stick_y;
+    cmd.close_control = close_control;
+    switch (button) {
+        case FS_KICK_PASS:    cmd.pass = true;         break;
+        case FS_KICK_THROUGH: cmd.through_ball = true; break;
+        case FS_KICK_CROSS:   cmd.cross_loft = true;   break;
+        case FS_KICK_SHOT:    cmd.shoot = true;        break;
+        default: break;
+    }
+    const int hold_steps = (int)(hold_time / dt);
+    for (int i = 0; i < hold_steps; i++) {
+        player_update(player, &cmd, dt, ball->pos);
+        physics_ball_step(ball, &params, dt);
+    }
+    probe.power_at_release = player->power;
+    /* release the buttons but keep the stick (and R2) where they are */
+    cmd.pass = false;
+    cmd.through_ball = false;
+    cmd.cross_loft = false;
+    cmd.shoot = false;
+
+    const int steps = (int)((FS_PLAYER_KICK_TIME + 0.10f) / dt);
+    for (int i = 0; i < steps; i++) {
+        player_update(player, &cmd, dt, ball->pos);
+        if (!probe.launched && player->last_kick_launched) {
+            probe.launched = true;
+            probe.strike_delay = (float)(i + 1) * dt;
+            probe.speed = HMM_LenV3(ball->vel);
+            probe.velocity = ball->vel;
+            probe.aim = player->kick_aim;
+            probe.elevation = player->last_kick_elevation;
+            probe.topspin = player->last_kick_topspin;
+            probe.sidespin = player->last_kick_sidespin;
+        }
+        if (player->kick_kind != FS_KICK_NONE) {
+            const int kick_foot = player->kick_foot;
+            const int plant_foot = 1 - kick_foot;
+            probe.plant_dist = fminf(probe.plant_dist, HMM_LenV3(HMM_SubV3(
+                HMM_V3(player->ybot.ankle[plant_foot].X, 0.0f, player->ybot.ankle[plant_foot].Z),
+                HMM_V3(ball->pos.X, 0.0f, ball->pos.Z))));
+            probe.foot_dist = fminf(probe.foot_dist, HMM_LenV3(HMM_SubV3(
+                HMM_V3(player->ybot.ankle[kick_foot].X, 0.0f, player->ybot.ankle[kick_foot].Z),
+                HMM_V3(ball->pos.X, 0.0f, ball->pos.Z))));
+            const float thigh = HMM_LenV3(HMM_SubV3(player->ybot.knee[kick_foot],
+                                                    player->ybot.hip[kick_foot]));
+            const float calf = HMM_LenV3(HMM_SubV3(player->ybot.ankle[kick_foot],
+                                                   player->ybot.knee[kick_foot]));
+            probe.worst_bone_error = fmaxf(probe.worst_bone_error,
+                                           fmaxf(fabsf(thigh - FS_YBOT_THIGH_LENGTH),
+                                                 fabsf(calf - FS_YBOT_CALF_LENGTH)));
+        }
+        probe.max_lean = fmaxf(probe.max_lean, fabsf(player->kick_lean));
+        physics_ball_step(ball, &params, dt);
+    }
+    if (probe.plant_dist > 1e8f) {
+        probe.plant_dist = 0.0f;
+    }
+    if (probe.foot_dist > 1e8f) {
+        probe.foot_dist = 0.0f;
+    }
+    return probe;
 }
 
 int player_ctrl_selftest(void) {
@@ -550,6 +889,132 @@ int player_ctrl_selftest(void) {
                      "the contact blend never stretches a bone (reach clamp holds)");
     }
 
+    /* 9) power gauge: 0.08 s -> 0.0, 0.75 s -> 1.0 (AGENTS.md 5.C.5) */
+    {
+        const HMM_Vec3 front = HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f);
+        const fs_kick_probe_t tap = fs_player_probe_kick(&ball, &player, FS_KICK_PASS,
+                                                         FS_PLAYER_KICK_CHARGE_MIN, 1.0f, 0.0f,
+                                                         false, front);
+        const fs_kick_probe_t full = fs_player_probe_kick(&ball, &player, FS_KICK_PASS,
+                                                          FS_PLAYER_KICK_CHARGE_MAX, 1.0f, 0.0f,
+                                                          false, front);
+        snprintf(detail, sizeof(detail), "power gauge: %.2f s -> %.2f, %.2f s -> %.2f",
+                 FS_PLAYER_KICK_CHARGE_MIN, (double)tap.power_at_release,
+                 FS_PLAYER_KICK_CHARGE_MAX, (double)full.power_at_release);
+        printf("     %s\n", detail);
+        player_check(&ctx, tap.power_at_release < 0.05f, "a 0.08 s tap leaves the gauge empty");
+        player_check(&ctx, full.power_at_release > 0.95f, "a 0.75 s hold fills the gauge");
+    }
+
+    /* 10) 360 degree aiming: the azimuth is exactly the left stick at release */
+    {
+        const float dirs[4][2] = { { 1.0f, 0.0f }, { 0.0f, 1.0f },
+                                   { -1.0f, 0.0f }, { 0.0f, -1.0f } };
+        int matched = 0;
+        for (int i = 0; i < 4; i++) {
+            const HMM_Vec3 aim = HMM_V3(dirs[i][0], 0.0f, dirs[i][1]);
+            HMM_Vec3 ball_pos = HMM_MulV3F(aim, 0.45f);
+            ball_pos.Y = FS_BALL_RADIUS;
+            const fs_kick_probe_t pr = fs_player_probe_kick(&ball, &player, FS_KICK_PASS,
+                                                            0.30f, dirs[i][0], dirs[i][1],
+                                                            false, ball_pos);
+            const HMM_Vec3 heading = SafeNormV3(HMM_V3(pr.velocity.X, 0.0f, pr.velocity.Z));
+            if (pr.launched && (HMM_DotV3(heading, aim) > 0.999f)) {
+                matched++;
+            }
+        }
+        player_check(&ctx, matched == 4,
+                     "the launch azimuth follows the left stick through 360 degrees");
+    }
+
+    /* 11) archetype bands (AGENTS.md 5.C.5) */
+    {
+        const HMM_Vec3 front = HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f);
+        const fs_kick_probe_t pass = fs_player_probe_kick(&ball, &player, FS_KICK_PASS,
+                                                          0.75f, 1.0f, 0.0f, false, front);
+        const fs_kick_probe_t through = fs_player_probe_kick(&ball, &player, FS_KICK_THROUGH,
+                                                             0.75f, 1.0f, 0.0f, false, front);
+        const fs_kick_probe_t cross = fs_player_probe_kick(&ball, &player, FS_KICK_CROSS,
+                                                           0.75f, 1.0f, 0.0f, false, front);
+        const fs_kick_probe_t shot = fs_player_probe_kick(&ball, &player, FS_KICK_SHOT,
+                                                          0.75f, 1.0f, 0.0f, false, front);
+        snprintf(detail, sizeof(detail),
+                 "pass %.1f m/s %.1f deg | through %.1f m/s (topspin %.0f) | "
+                 "cross %.1f m/s %.1f deg | shot %.1f m/s %.1f deg",
+                 (double)pass.speed, RadToDeg(pass.elevation), (double)through.speed,
+                 (double)through.topspin, (double)cross.speed, RadToDeg(cross.elevation),
+                 (double)shot.speed, RadToDeg(shot.elevation));
+        printf("     %s\n", detail);
+        player_check(&ctx,
+                     (pass.speed >= 10.0f) && (pass.speed <= 24.0f) &&
+                     (RadToDeg(pass.elevation) <= 3.1f),
+                     "ground pass: 10-24 m/s on a flat trajectory");
+        player_check(&ctx, through.topspin < -1.0f,
+                     "through ball: backspin so it checks for a runner");
+        player_check(&ctx,
+                     (RadToDeg(cross.elevation) >= 17.9f) && (RadToDeg(cross.elevation) <= 32.1f),
+                     "cross: 18-32 degrees of loft");
+        player_check(&ctx, (shot.speed >= 16.0f) && (shot.speed <= 33.0f),
+                     "manual shot: 16-33 m/s");
+        player_check(&ctx, RadToDeg(shot.elevation) > RadToDeg(pass.elevation) + 10.0f,
+                     "a full-power shot rises well above a pass");
+    }
+
+    /* 12) the R2 finesse shot trades power for curl */
+    {
+        const HMM_Vec3 front = HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f);
+        const fs_kick_probe_t fin = fs_player_probe_kick(&ball, &player, FS_KICK_SHOT,
+                                                         0.75f, 0.30f, 0.95f, true, front);
+        snprintf(detail, sizeof(detail),
+                 "finesse shot: %.1f m/s (driven cap %.0f), sidespin %.0f rad/s",
+                 (double)fin.speed, (double)FS_KICK_PROFILES[FS_KICK_SHOT].speed_max,
+                 (double)fin.sidespin);
+        printf("     %s\n", detail);
+        player_check(&ctx, fin.launched, "R2 turns a shot into a finesse shot");
+        player_check(&ctx, fin.speed <= (FS_KICK_PROFILES[FS_KICK_FINESSE].speed_max + 0.1f),
+                     "the finesse shot is capped below the driven shot's power");
+        player_check(&ctx, fabsf(fin.sidespin) > 50.0f, "the finesse shot curls (high sidespin)");
+    }
+
+    /* 13) strike synchronisation, plant-foot placement and the kick pose */
+    {
+        const fs_kick_probe_t pr = fs_player_probe_kick(&ball, &player, FS_KICK_SHOT,
+                                                        0.75f, 1.0f, 0.0f, false,
+                                                        HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f));
+        const float strike_time = FS_PLAYER_KICK_TIME * FS_PLAYER_KICK_STRIKE_PHASE;
+        snprintf(detail, sizeof(detail),
+                 "strike at %.3f s (kick %.2f s, strike phase %.2f -> %.3f s), plant %.2f m, "
+                 "foot %.2f m, bone error %.5f m, lean %.2f rad",
+                 (double)pr.strike_delay, FS_PLAYER_KICK_TIME, FS_PLAYER_KICK_STRIKE_PHASE,
+                 (double)strike_time, (double)pr.plant_dist, (double)pr.foot_dist,
+                 (double)pr.worst_bone_error, (double)pr.max_lean);
+        printf("     %s\n", detail);
+        player_check(&ctx, pr.launched, "a kick within reach launches the ball");
+        player_check(&ctx, (pr.strike_delay > 0.05f) &&
+                           (fabsf(pr.strike_delay - strike_time) < 0.04f),
+                     "the ball is struck at the animation's strike phase, not at release");
+        player_check(&ctx, (pr.plant_dist > 0.20f) && (pr.plant_dist < 0.48f),
+                     "the plant foot is placed beside the ball");
+        player_check(&ctx, pr.foot_dist < 0.30f, "the kicking foot sweeps through the ball");
+        player_check(&ctx, pr.worst_bone_error < 2e-3f,
+                     "the kick pose never stretches a bone (reach clamp holds)");
+        player_check(&ctx, pr.max_lean > 0.02f, "the torso counter-leans through the kick");
+    }
+
+    /* 14) a kick only lands when the ball is within kicking reach */
+    {
+        const fs_kick_probe_t far_kick = fs_player_probe_kick(&ball, &player, FS_KICK_PASS,
+                                                              0.30f, 0.0f, 0.0f, false,
+                                                              HMM_V3(3.0f, FS_BALL_RADIUS, 0.0f));
+        const fs_kick_probe_t near_kick = fs_player_probe_kick(&ball, &player, FS_KICK_PASS,
+                                                               0.30f, 0.0f, 0.0f, false,
+                                                               HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f));
+        player_check(&ctx, !far_kick.launched, "a kick whiffs when the ball is out of reach");
+        player_check(&ctx, near_kick.launched, "the same kick lands when the ball is at the feet");
+    }
+
     printf("    %d checks, %d failures\n", ctx.checks, ctx.failures);
     return ctx.failures;
 }
+
+

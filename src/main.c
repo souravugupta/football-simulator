@@ -275,7 +275,9 @@ static fs_player_cmd_t app_build_command(void) {
     close_control = close_control || fs_key(SAPP_KEYCODE_LEFT_CONTROL);
 
     if (g_app.demo_mode) {
-        /* scripted run: a slow circle so the gait can be judged hands-free */
+        /* scripted run: a slow circle so the gait can be judged hands-free, plus
+           a periodic charged shot so the kick animation and the power-gauge /
+           aim-indicator feedback are exercised too */
         stick_x = sinf(g_app.demo_time * 0.55f);
         stick_y = cosf(g_app.demo_time * 0.55f);
         sprint = false;
@@ -292,11 +294,15 @@ static fs_player_cmd_t app_build_command(void) {
     cmd.move_y = world.Z;
     cmd.sprint = sprint;
     cmd.close_control = close_control;
-    /* kick buttons: read from gamepad (M5 will act on them) */
-    cmd.pass = g_app.input.pass;
-    cmd.through_ball = g_app.input.through_ball;
-    cmd.cross_loft = g_app.input.cross_loft;
-    cmd.shoot = g_app.input.shoot;
+    /* kick buttons: gamepad first, then keyboard test bindings (J/K/L/I) */
+    cmd.pass = g_app.input.pass || fs_key(SAPP_KEYCODE_J);
+    cmd.through_ball = g_app.input.through_ball || fs_key(SAPP_KEYCODE_K);
+    cmd.cross_loft = g_app.input.cross_loft || fs_key(SAPP_KEYCODE_L);
+    cmd.shoot = g_app.input.shoot || fs_key(SAPP_KEYCODE_I);
+    if (g_app.demo_mode) {
+        /* charge a shot for 0.5 s every 3 s so the kick path runs hands-free */
+        cmd.shoot = fmodf(g_app.demo_time, 3.0f) < 0.5f;
+    }
     return cmd;
 }
 
@@ -356,6 +362,53 @@ static void app_queue_player_debug(const fs_player_t* p) {
     }
 }
 
+/* Milestone 5: minimalist world-space feedback -- a power-gauge ring around the
+   player's feet and a ground aim indicator that fades after release. */
+static void app_queue_kick_feedback(const fs_player_t* p) {
+    const bool charging = (p->charge_kind != FS_KICK_NONE);
+    const float fade = (p->aim_fade > 0.0f) ? (p->aim_fade / FS_PLAYER_AIM_FADE_TIME) : 0.0f;
+    if (!charging && (fade <= 0.0f)) {
+        return;
+    }
+    const HMM_Vec3 feet = HMM_AddV3(p->ybot.position, HMM_V3(0.0f, 0.02f, 0.0f));
+    const HMM_Vec3 aim = p->aim;
+    const float alpha = charging ? 1.0f : fade;
+
+    /* aim indicator: length reads the power, it dims away after the kick */
+    const float len = FS_PLAYER_AIM_LINE_LENGTH * (0.30f + (0.70f * p->power));
+    const HMM_Vec3 tip = HMM_AddV3(feet, HMM_MulV3F(aim, len));
+    const HMM_Vec4 aim_col = HMM_V4(1.0f, 0.95f, 0.35f, 0.75f * alpha);
+    renderer_debug_line(feet, tip, aim_col);
+    /* a few dashes along the line so it reads as a ground indicator */
+    const HMM_Vec3 side = HMM_V3(-aim.Z, 0.0f, aim.X);
+    for (int i = 1; i <= 5; i++) {
+        const float t = (float)i / 6.0f;
+        const HMM_Vec3 c = HMM_AddV3(feet, HMM_MulV3F(aim, len * t));
+        renderer_debug_line(HMM_AddV3(c, HMM_MulV3F(side, -0.16f)),
+                            HMM_AddV3(c, HMM_MulV3F(side, 0.16f)), aim_col);
+    }
+
+    /* power gauge: full ring in a dim tint with the charged arc drawn bright */
+    if (charging) {
+        const int segments = 32;
+        const float radius = FS_PLAYER_POWER_RING_RADIUS;
+        const float base = atan2f(aim.Z, aim.X);
+        HMM_Vec3 prev = HMM_V3(feet.X + (cosf(base) * radius), feet.Y,
+                               feet.Z + (sinf(base) * radius));
+        for (int i = 1; i <= segments; i++) {
+            const float t = (float)i / (float)segments;
+            const float angle = base + (FS_TWO_PI * t);
+            const HMM_Vec3 cur = HMM_V3(feet.X + (cosf(angle) * radius), feet.Y,
+                                        feet.Z + (sinf(angle) * radius));
+            const HMM_Vec4 col = (t <= p->power)
+                               ? HMM_V4(1.00f, 0.80f, 0.20f, 0.95f)
+                               : HMM_V4(0.85f, 0.85f, 0.85f, 0.22f);
+            renderer_debug_line(prev, cur, col);
+            prev = cur;
+        }
+    }
+}
+
 /* -------------------------------------------------------------------------------
    fixed-timestep simulation update (always called with FS_FIXED_DT)
    ------------------------------------------------------------------------------- */
@@ -371,6 +424,14 @@ static void app_update(float dt) {
     player_update(&g_app.player, &cmd, dt, g_app.ball.pos);
     if (g_app.demo_mode) {
         g_app.demo_time += dt;
+        /* the scripted run circles away from the centre spot, so the ball is
+           placed at the player's feet at the start of each kick cycle: the
+           charge, the strike and the follow-through all get exercised */
+        if (fmodf(g_app.demo_time, 3.0f) < 0.05f) {
+            const HMM_Vec3 front = HMM_AddV3(g_app.player.ybot.position,
+                                             HMM_MulV3F(g_app.player.ybot.facing_dir, 0.45f));
+            physics_ball_reset(&g_app.ball, HMM_V3(front.X, FS_BALL_RADIUS, front.Z));
+        }
         /* keep the scripted demo framed behind the player (smoothly). The
            interactive camera is deliberately left alone here: it only recentres
            when the player asks for it with L1 / R, per AGENTS.md. */
@@ -446,6 +507,11 @@ static void app_update(float dt) {
                g_app.player.ybot.feet[0].steps_taken, g_app.player.ybot.feet[1].steps_taken,
                RadToDeg(g_app.player.ybot.lean_roll),
                g_app.input.connected ? " [gamepad]" : " [keyboard]");
+        printf("[kick] %s | gauge %.2f | last: %s %.1f m/s %.1f deg (top %.0f side %.0f)\n",
+               (g_app.player.charge_kind != FS_KICK_NONE) ? "charging" : "idle",
+               g_app.player.power, player_kick_name(g_app.player.last_kick_kind),
+               g_app.player.last_kick_speed, RadToDeg(g_app.player.last_kick_elevation),
+               g_app.player.last_kick_topspin, g_app.player.last_kick_sidespin);
         fflush(stdout);
     }
 }
@@ -523,6 +589,8 @@ static void app_init(void) {
     printf("[app] player: WASD/arrows move, SPACE sprint, LEFT CTRL close control\n");
     printf("[app] controls: stride-synced dribble taps | double-tap SPACE to knock the ball on\n");
     printf("[app] first touch: run onto a pass | hold LEFT CTRL (R2) to trap it dead\n");
+    printf("[app] kicking (hold to charge, direction = movement): J pass, K through, "
+           "L cross, I shot, I+R2 finesse\n");
     printf("[app] gamepad: left stick move, R1 sprint, R2 close control, L1 recentre camera, Select debug\n");
     printf("[app] TAB debug overlay | O auto-orbit | ESC quit\n");
     printf("[app] launcher: 1-6 preset, ENTER fire at the centre spot, [ ] spin, - = power, B reset ball\n");
@@ -594,10 +662,18 @@ static void app_frame(void) {
     /* solve the Y-Bot pose for this frame and hand it to the renderer */
     player_build_render(&g_app.player, &g_app.rig);
 
+    /* gameplay feedback (power gauge / aim indicator) is drawn from the same line
+       batch as the debug overlay, but independently of its toggle */
+    app_queue_kick_feedback(&g_app.player);
+    const bool show_feedback = (g_app.player.charge_kind != FS_KICK_NONE) ||
+                               (g_app.player.aim_fade > 0.0f) ||
+                               (g_app.player.kick_kind != FS_KICK_NONE);
+
     renderer_draw(&(fs_frame_desc_t){
         .view_proj = view_proj,
         .cam_pos = cam->eye,
         .debug_overlay = g_app.debug_overlay,
+        .show_feedback = show_feedback,
         .ball = {
             .pos = g_app.ball.pos,
             .orientation = g_app.ball.orientation,

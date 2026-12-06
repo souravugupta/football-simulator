@@ -39,6 +39,7 @@ static float fs_ybot_bob(const fs_ybot_t* bot);
 static float fs_ybot_pelvis_height(const fs_ybot_t* bot);
 static float fs_ybot_horizontal_limit(const fs_ybot_t* bot);
 static void fs_ybot_blend_contact(fs_ybot_t* bot, int i);
+static void fs_ybot_apply_kick_pose(fs_ybot_t* bot, int i);
 
 /* -------------------------------------------------------------------------------
    Locomotion: 360 degree movement intent, separate acceleration/braking curves
@@ -324,6 +325,19 @@ static void fs_ybot_blend_contact(fs_ybot_t* bot, int i) {
     foot->position.Z = LerpF(foot->position.Z, bot->touch_point.Z, w);
 }
 
+/*
+   Kick pose override (Milestone 5). While a kick is playing the legs are fully
+   procedural: the kicking foot sweeps through the ball contact point and the
+   other foot plants beside it. Both targets still pass through the reach clamp
+   in ybot_solve_pose(), so the bones stay exactly one mesh length long.
+*/
+static void fs_ybot_apply_kick_pose(fs_ybot_t* bot, int i) {
+    if (!bot->kick_active) {
+        return;
+    }
+    bot->feet[i].position = (i == bot->kick_foot) ? bot->kick_point : bot->kick_plant;
+}
+
 static void ybot_update_gait(fs_ybot_t* bot, float dt) {
     const HMM_Vec3 left = fs_left_from_yaw(bot->facing_yaw);
     const HMM_Vec3 forward = fs_axis_from_yaw(bot->facing_yaw);
@@ -368,6 +382,7 @@ static void ybot_update_gait(fs_ybot_t* bot, float dt) {
             foot->position.Y = FS_YBOT_ANKLE_HEIGHT;
             foot->swinging = false;
             fs_ybot_blend_contact(bot, i);
+            fs_ybot_apply_kick_pose(bot, i);
             continue;
         }
 
@@ -391,6 +406,7 @@ static void ybot_update_gait(fs_ybot_t* bot, float dt) {
             foot->position.Y = FS_YBOT_ANKLE_HEIGHT;
             fs_ybot_limit_foothold(bot, foot, lateral);   /* reach safety net */
             fs_ybot_blend_contact(bot, i);
+            fs_ybot_apply_kick_pose(bot, i);
             continue;
         }
 
@@ -416,6 +432,7 @@ static void ybot_update_gait(fs_ybot_t* bot, float dt) {
         const float lift = step_height * sinf(FS_PI * s);
         foot->position = HMM_V3(ground.X, FS_YBOT_ANKLE_HEIGHT + lift, ground.Z);
         fs_ybot_blend_contact(bot, i);
+        fs_ybot_apply_kick_pose(bot, i);
     }
 }
 
@@ -430,8 +447,10 @@ static void ybot_solve_pose(fs_ybot_t* bot, HMM_Vec3 look_target, float dt) {
     bot->facing_dir = forward;
     bot->torso_yaw = bot->facing_yaw;
 
-    /* torso: banked into turns (centripetal) and pitched under acceleration */
-    const HMM_Quat bank = QuatFromAxisAngle(forward, bot->lean_roll);
+    /* torso: banked into turns (centripetal), pitched under acceleration and
+       counter-leaned away from the ball during a kick */
+    const float torso_roll = bot->lean_roll + bot->kick_lean;
+    const HMM_Quat bank = QuatFromAxisAngle(forward, torso_roll);
     const HMM_Quat pitch = QuatFromAxisAngle(left, -bot->lean_pitch);
     const HMM_Quat torso_rotation = HMM_NormQ(HMM_MulQ(pitch, bank));
     bot->torso_up = SafeNormV3(HMM_RotateV3Q(HMM_V3(0.0f, 1.0f, 0.0f), torso_rotation));
@@ -652,6 +671,12 @@ void ybot_update(fs_ybot_t* bot, const fs_ybot_cmd_t* cmd, float dt, HMM_Vec3 lo
     bot->touch_foot = cmd->touch_foot;
     bot->touch_point = cmd->touch_point;
     bot->touch_weight = cmd->touch_weight;
+    /* kick pose override (Milestone 5); read by the gait and the torso solve */
+    bot->kick_active = cmd->kick_active;
+    bot->kick_foot = cmd->kick_foot;
+    bot->kick_point = cmd->kick_point;
+    bot->kick_plant = cmd->kick_plant;
+    bot->kick_lean = cmd->kick_lean;
     ybot_update_gait(bot, dt);
     ybot_solve_pose(bot, look_target, dt);
 }

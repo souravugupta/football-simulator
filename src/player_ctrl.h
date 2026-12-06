@@ -50,6 +50,48 @@
    at 120 Hz, short enough that the foot rejoins the gait immediately. */
 #define FS_PLAYER_TOUCH_TIME          0.18f
 
+/* ---- kick / power gauge tuning (AGENTS.md 5.C.5) ---- */
+#define FS_PLAYER_KICK_CHARGE_MIN     0.08f   /* s hold -> power 0.0            */
+#define FS_PLAYER_KICK_CHARGE_MAX     0.75f   /* s hold -> power 1.0            */
+#define FS_PLAYER_KICK_TIME           0.30f   /* s: whole kick animation        */
+#define FS_PLAYER_KICK_STRIKE_PHASE   0.45f   /* animation phase at first contact */
+#define FS_PLAYER_KICK_RADIUS         1.25f   /* m: the ball must be this close  */
+#define FS_PLAYER_PLANT_OFFSET        0.32f   /* m: plant foot beside the ball   */
+#define FS_PLAYER_POWER_RING_RADIUS   0.62f   /* m: power gauge ring around the feet */
+#define FS_PLAYER_AIM_LINE_LENGTH     7.0f    /* m: base length of the aim indicator */
+#define FS_PLAYER_AIM_FADE_TIME       0.45f   /* s: how long the aim line lingers    */
+
+/* Kick archetypes (AGENTS.md 5.C.5). */
+typedef enum fs_kick_kind_t {
+    FS_KICK_NONE = 0,
+    FS_KICK_PASS,       /* A / Cross    : low, crisp, slight topspin          */
+    FS_KICK_THROUGH,    /* Y / Triangle : backspin so it checks for a runner  */
+    FS_KICK_CROSS,      /* B / Circle   : high, curled by the wind-up         */
+    FS_KICK_SHOT,       /* X / Square   : driven, elevation from the pull-back*/
+    FS_KICK_FINESSE,    /* X + R2      : controlled, reduced power, curled    */
+    FS_KICK_KIND_COUNT
+} fs_kick_kind_t;
+
+/* How the launch elevation is chosen for an archetype. */
+typedef enum fs_kick_elev_mode_t {
+    FS_ELEV_POWER = 0,   /* the power gauge alone drives it (pass / through / cross) */
+    FS_ELEV_DEFLECT      /* power plus the stick's deflection amount (driven shots) */
+} fs_kick_elev_mode_t;
+
+typedef struct fs_kick_profile_t {
+    const char* name;
+    float speed_min, speed_max;   /* m/s                       */
+    float elev_min, elev_max;     /* radians                   */
+    fs_kick_elev_mode_t elev_mode;
+    float spin_top;               /* rad/s (constant)          */
+    float spin_side_max;          /* rad/s, scaled by the wind-up curl */
+} fs_kick_profile_t;
+
+extern const fs_kick_profile_t FS_KICK_PROFILES[FS_KICK_KIND_COUNT];
+
+/* Human-readable archetype name (for logs / debug prints). */
+const char* player_kick_name(fs_kick_kind_t kind);
+
 /* Movement intent built by the app from gamepad/keyboard, passed to the player. */
 typedef struct fs_player_cmd_t {
     float move_x;               /* -1..1, world +X (already camera-relative -> world) */
@@ -93,6 +135,35 @@ typedef struct fs_player_t {
     int         touch_foot;       /* 0 = left, 1 = right */
     float       touch_timer;      /* s remaining in the contact window */
     HMM_Vec3    touch_point;      /* ankle target where the foot meets the ball */
+
+    /* ---- Milestone 5: kick charging, power gauge and the kick animation ---- */
+    fs_kick_kind_t charge_kind;   /* button being charged (FS_KICK_NONE = idle) */
+    float       charge_time;      /* s the button has been held                  */
+    float       power;            /* 0..1 power gauge                            */
+    float       curl_sum;         /* wind-up lateral deflection accumulator      */
+    float       curl_time;        /* s of wind-up sampled                        */
+    float       curl;             /* averaged lateral deflection (-1..1)         */
+    HMM_Vec3    charge_ref;       /* facing captured when the wind-up began      */
+    HMM_Vec3    aim;              /* current aim direction (unit, XZ)            */
+    float       aim_fade;         /* s remaining on the aim indicator            */
+
+    fs_kick_kind_t kick_kind;     /* animation in progress (FS_KICK_NONE = idle) */
+    float       kick_timer;       /* s into the kick animation                   */
+    bool        kick_struck;      /* the impulse has been applied                */
+    int         kick_foot;        /* 0 = left, 1 = right                         */
+    HMM_Vec3    kick_aim;         /* aim captured at release                     */
+    float       kick_power;       /* power captured at release                   */
+    float       kick_deflect;     /* stick deflection magnitude at release       */
+    float       kick_lean;        /* torso counter-lean for this kick            */
+
+    /* diagnostics, also used by the self test */
+    int         kicks_taken;
+    fs_kick_kind_t last_kick_kind;
+    bool        last_kick_launched;
+    float       last_kick_speed;
+    float       last_kick_elevation;
+    float       last_kick_topspin;
+    float       last_kick_sidespin;
 
     /* internal: footfall / double-tap tracking */
     int         last_footfall_total; /* total steps at last dribble check */

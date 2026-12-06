@@ -796,7 +796,9 @@ void renderer_init(void) {
     fs_apply_mesh_layout(&shadow_pip, &g_r.turf);
     g_r.pip_shadow = sg_make_pipeline(&shadow_pip);
 
-    /* debug line pipeline: unlit, no depth writes, no index buffer */
+    /* debug line pipeline: unlit, no depth writes, no index buffer.
+       Alpha blending is enabled so gameplay feedback (the M5 power gauge and aim
+       indicator) can fade out; the developer overlay uses opaque colours. */
     sg_pipeline_desc line_pip = {
         .shader = g_r.shd_line,
         .depth = {
@@ -806,10 +808,19 @@ void renderer_init(void) {
         },
         .color_count = 1,
         .colors[0].pixel_format = g_r.color_format,
+        .colors[0].blend = {
+            .enabled = true,
+            .src_factor_rgb = SG_BLENDFACTOR_SRC_ALPHA,
+            .dst_factor_rgb = SG_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
+            .op_rgb = SG_BLENDOP_ADD,
+            .src_factor_alpha = SG_BLENDFACTOR_ONE,
+            .dst_factor_alpha = SG_BLENDFACTOR_ZERO,
+            .op_alpha = SG_BLENDOP_ADD,
+        },
         .primitive_type = SG_PRIMITIVETYPE_LINES,
         .index_type = SG_INDEXTYPE_NONE,
         .sample_count = g_r.sample_count,
-        .label = "pipeline-debug-line",
+        .label = "pipeline-feedback-line",
     };
     line_pip.layout.buffers[0].stride = (int)sizeof(fs_line_vertex_t);
     line_pip.layout.attrs[0] = (sg_vertex_attr_state){ .buffer_index = 0, .offset = 0, .format = SG_VERTEXFORMAT_FLOAT3 };
@@ -1035,8 +1046,8 @@ void renderer_draw(const fs_frame_desc_t* frame) {
         fs_draw_rig(&frame->rig, true, &vs_params, &fs_params);
     }
 
-    /* debug overlay */
-    if (frame->debug_overlay && (num_line_verts > 0)) {
+    /* debug overlay + gameplay feedback (same line batch) */
+    if ((frame->debug_overlay || frame->show_feedback) && (num_line_verts > 0)) {
         sg_apply_pipeline(g_r.pip_line);
         sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = g_r.line_vbuf });
         sg_apply_uniforms(0, &(sg_range){ &vs_params, sizeof(vs_params) });
