@@ -56,10 +56,19 @@
 #define FS_PLAYER_KICK_TIME           0.30f   /* s: whole kick animation        */
 #define FS_PLAYER_KICK_STRIKE_PHASE   0.45f   /* animation phase at first contact */
 #define FS_PLAYER_KICK_RADIUS         1.25f   /* m: the ball must be this close  */
-#define FS_PLAYER_PLANT_OFFSET        0.32f   /* m: plant foot beside the ball   */
 #define FS_PLAYER_POWER_RING_RADIUS   0.62f   /* m: power gauge ring around the feet */
 #define FS_PLAYER_AIM_LINE_LENGTH     7.0f    /* m: base length of the aim indicator */
 #define FS_PLAYER_AIM_FADE_TIME       0.45f   /* s: how long the aim line lingers    */
+/* Kick pose geometry. The pelvis drops so the standing leg can plant beside the
+   ball and the kicking leg can sweep through it without the IK clamping either
+   at full reach (a standing figure is already at ~99% of its leg reach). */
+#define FS_PLAYER_KICK_CROUCH         0.090f  /* m: pelvis drop during a kick */
+#define FS_PLAYER_PLANT_LATERAL       0.260f  /* m: plant foot beside the body */
+#define FS_PLAYER_PLANT_FORWARD       0.180f  /* m: plant foot ahead of the body */
+#define FS_PLAYER_KICK_BACK           0.500f  /* m: wind-up reach behind the ball */
+#define FS_PLAYER_KICK_CONTACT        0.150f  /* m: ankle offset at contact    */
+#define FS_PLAYER_KICK_FOLLOW         0.200f  /* m: follow-through past the ball */
+#define FS_PLAYER_KICK_FOLLOW_LIFT    0.220f  /* m: foot lift on the follow-through */
 
 /* Kick archetypes (AGENTS.md 5.C.5). */
 typedef enum fs_kick_kind_t {
@@ -152,9 +161,11 @@ typedef struct fs_player_t {
     bool        kick_struck;      /* the impulse has been applied                */
     int         kick_foot;        /* 0 = left, 1 = right                         */
     HMM_Vec3    kick_aim;         /* aim captured at release                     */
+    HMM_Vec3    kick_ball;        /* ball offset from the body, frozen at release */
     float       kick_power;       /* power captured at release                   */
     float       kick_deflect;     /* stick deflection magnitude at release       */
     float       kick_lean;        /* torso counter-lean for this kick            */
+    float       kick_crouch;      /* smoothed pelvis drop (loaded during wind-up) */
 
     /* diagnostics, also used by the self test */
     int         kicks_taken;

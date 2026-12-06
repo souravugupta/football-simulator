@@ -244,12 +244,18 @@ static float fs_player_kick_elevation(fs_kick_kind_t kind, float power, float de
            (0.75f + (0.25f * ClampF(power, 0.0f, 1.0f)));
 }
 
-/* Starts a kick animation. The ball is only struck at
-   FS_PLAYER_KICK_STRIKE_PHASE, so the foot arrives at the ball exactly when the
-   impulse is applied (plant foot down, foot swept through). */
+/* Starts a kick animation. Returns without swinging at all if the ball is out of
+   kicking reach, so the player never mimes a kick at a ball he cannot touch. The
+   ball's position is frozen here as the contact anchor: tracking the live ball
+   made both legs chase it once it was struck (and fly out to full reach at hip
+   height when the ball was far away). */
 static void fs_player_start_kick(fs_player_t* p, fs_kick_kind_t kind,
                                  HMM_Vec3 aim, float power, float deflect, float curl) {
     const HMM_Vec3 ball_flat = HMM_V3(p->ball->pos.X, 0.0f, p->ball->pos.Z);
+    const HMM_Vec3 player_flat = HMM_V3(p->ybot.position.X, 0.0f, p->ybot.position.Z);
+    if (HMM_LenV3(HMM_SubV3(ball_flat, player_flat)) > FS_PLAYER_KICK_RADIUS) {
+        return;   /* out of range: no swing, no animation */
+    }
     const HMM_Vec3 f0 = HMM_V3(p->ybot.feet[0].position.X, 0.0f, p->ybot.feet[0].position.Z);
     const HMM_Vec3 f1 = HMM_V3(p->ybot.feet[1].position.X, 0.0f, p->ybot.feet[1].position.Z);
 
@@ -258,6 +264,11 @@ static void fs_player_start_kick(fs_player_t* p, fs_kick_kind_t kind,
     p->kick_struck = false;
     p->last_kick_kind = kind;
     p->kick_aim = aim;
+    /* freeze the ball's offset RELATIVE TO THE BODY for the whole animation.
+       Anchoring on the live ball made both legs chase it once it was struck, and
+       anchoring on a fixed world point made a running player's legs trail behind
+       him as his body left the anchor. A body-relative anchor fixes both. */
+    p->kick_ball = HMM_SubV3(ball_flat, player_flat);
     p->kick_power = power;
     p->kick_deflect = deflect;
     p->curl = curl;
@@ -294,36 +305,45 @@ static void fs_player_kick_strike(fs_player_t* p) {
     p->last_kick_sidespin = spin_side;
 }
 
-/* Foot targets for the kick animation: the striking foot swings back, drives
-   through the ball and follows through along the aim, while the other foot
-   plants beside the ball for balance (AGENTS.md 5.B / 5.C.5). */
+/* Foot targets for the kick animation, measured from the FROZEN contact anchor:
+   the kicking foot swings back, drives through the ball and follows through
+   (lifting) past it, while the other foot stays planted beside the body. Only
+   one leg ever swings, and the plant foot is close enough to the hip that the IK
+   never has to clamp it. */
 static void fs_player_kick_targets(const fs_player_t* p, HMM_Vec3* out_kick,
                                    HMM_Vec3* out_plant) {
     const float ph = ClampF(p->kick_timer / FS_PLAYER_KICK_TIME, 0.0f, 1.0f);
-    const HMM_Vec3 ball_flat = HMM_V3(p->ball->pos.X, 0.0f, p->ball->pos.Z);
     const HMM_Vec3 aim = p->kick_aim;
     const HMM_Vec3 left = HMM_V3(-aim.Z, 0.0f, aim.X);
+    const HMM_Vec3 player = HMM_V3(p->ybot.position.X, 0.0f, p->ybot.position.Z);
+    const HMM_Vec3 ball = HMM_AddV3(player, p->kick_ball);   /* body-relative anchor */
     const float strike = FS_PLAYER_KICK_STRIKE_PHASE;
 
     float offset;
+    float lift;
     if (ph < 0.30f) {
-        offset = LerpF(-0.15f, -0.50f, SmoothStepF(ph / 0.30f));            /* wind up */
+        /* wind up: the foot draws back off the ground */
+        offset = LerpF(-FS_PLAYER_KICK_CONTACT, -FS_PLAYER_KICK_BACK, SmoothStepF(ph / 0.30f));
+        lift = 0.05f * sinf(FS_PI * (ph / 0.30f));
     } else if (ph < strike) {
-        offset = LerpF(-0.50f, -0.15f,
-                       SmoothStepF((ph - 0.30f) / (strike - 0.30f)));       /* drive in */
+        /* drive in: the foot comes down and through the ball */
+        const float u = SmoothStepF((ph - 0.30f) / (strike - 0.30f));
+        offset = LerpF(-FS_PLAYER_KICK_BACK, -FS_PLAYER_KICK_CONTACT, u);
+        lift = 0.05f * (1.0f - u);
     } else {
-        offset = LerpF(-0.15f, 0.20f,
-                       SmoothStepF((ph - strike) / (1.0f - strike)));       /* follow through */
+        /* follow through: the foot swings past the ball and lifts away */
+        const float u = SmoothStepF((ph - strike) / (1.0f - strike));
+        offset = LerpF(-FS_PLAYER_KICK_CONTACT, FS_PLAYER_KICK_FOLLOW, u);
+        lift = FS_PLAYER_KICK_FOLLOW_LIFT * u;
     }
-    const float lift = 0.06f * sinf(FS_PI * ph);
-    *out_kick = HMM_AddV3(ball_flat, HMM_MulV3F(aim, offset));
+    *out_kick = HMM_AddV3(ball, HMM_MulV3F(aim, offset));
     out_kick->Y = FS_YBOT_ANKLE_HEIGHT + lift;
 
-    /* plant foot: the other foot, beside the ball, on its own side of the aim */
+    /* plant foot: planted on the ground beside the body, ahead of the hip */
     const float plant_side = (p->kick_foot == 0) ? -1.0f : 1.0f;
-    const HMM_Vec3 plant = HMM_AddV3(ball_flat,
-                                     HMM_AddV3(HMM_MulV3F(left, plant_side * FS_PLAYER_PLANT_OFFSET),
-                                               HMM_MulV3F(aim, -0.10f)));
+    const HMM_Vec3 plant = HMM_AddV3(player,
+                                     HMM_AddV3(HMM_MulV3F(left, plant_side * FS_PLAYER_PLANT_LATERAL),
+                                               HMM_MulV3F(aim, FS_PLAYER_PLANT_FORWARD)));
     *out_plant = HMM_V3(plant.X, FS_YBOT_ANKLE_HEIGHT, plant.Z);
 }
 
@@ -407,6 +427,19 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
     }
     const bool kicking = (player->kick_kind != FS_KICK_NONE);
 
+    /* Pelvis "loading": the player sits into the kick while charging, holds it
+       through the strike and rises out of it. Loading it during the wind-up
+       (rather than during the swing) is what gives the plant foot enough room to
+       reach the ground on the very first swing frame. */
+    float crouch_target = 0.0f;
+    if (player->charge_kind != FS_KICK_NONE) {
+        crouch_target = FS_PLAYER_KICK_CROUCH;
+    } else if (kicking &&
+               ((player->kick_timer / FS_PLAYER_KICK_TIME) < FS_PLAYER_KICK_STRIKE_PHASE)) {
+        crouch_target = FS_PLAYER_KICK_CROUCH;
+    }
+    player->kick_crouch += (crouch_target - player->kick_crouch) * (1.0f - expf(-dt / 0.08f));
+
     /* --- ball relative to player --- */
     const HMM_Vec3 to_ball = fs_player_to_ball_flat(player);
     const float ball_dist = HMM_LenV3(to_ball);
@@ -488,6 +521,7 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
     ybot_cmd.kick_point = HMM_V3(0.0f, 0.0f, 0.0f);
     ybot_cmd.kick_plant = HMM_V3(0.0f, 0.0f, 0.0f);
     ybot_cmd.kick_lean = player->kick_lean;
+    ybot_cmd.kick_crouch = player->kick_crouch;
     if (kicking) {
         HMM_Vec3 kick_point;
         HMM_Vec3 kick_plant;
@@ -495,6 +529,7 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
         ybot_cmd.kick_active = true;
         ybot_cmd.kick_point = kick_point;
         ybot_cmd.kick_plant = kick_plant;
+        ybot_cmd.kick_lean = player->kick_lean;
     }
     /* ramp the blend in and out across the contact window so the foot eases onto
        the ball instead of snapping to it */
@@ -548,7 +583,10 @@ typedef struct fs_kick_probe_t {
     float    topspin;           /* rad/s                             */
     float    sidespin;          /* rad/s                             */
     float    plant_dist;        /* m, plant foot to ball (minimum)   */
+    float    plant_max_move;    /* m, how far the plant foot travelled */
     float    foot_dist;         /* m, kicking foot to ball (minimum) */
+    float    max_ankle_y;       /* m, highest ankle of either foot   */
+    int      kick_frames;       /* frames the kick animation was active */
     float    worst_bone_error;  /* m                                 */
     float    max_lean;          /* rad                               */
     float    power_at_release;  /* 0..1                              */
@@ -595,6 +633,8 @@ static fs_kick_probe_t fs_player_probe_kick(fs_ball_t* ball, fs_player_t* player
     cmd.shoot = false;
 
     const int steps = (int)((FS_PLAYER_KICK_TIME + 0.10f) / dt);
+    HMM_Vec3 plant_start = HMM_V3(0.0f, 0.0f, 0.0f);
+    bool plant_seen = false;
     for (int i = 0; i < steps; i++) {
         player_update(player, &cmd, dt, ball->pos);
         if (!probe.launched && player->last_kick_launched) {
@@ -610,6 +650,22 @@ static fs_kick_probe_t fs_player_probe_kick(fs_ball_t* ball, fs_player_t* player
         if (player->kick_kind != FS_KICK_NONE) {
             const int kick_foot = player->kick_foot;
             const int plant_foot = 1 - kick_foot;
+            /* measured relative to the BODY: a running player's plant foot must
+               travel with him, so only the body-relative offset shows a swing */
+            const HMM_Vec3 body = HMM_V3(player->ybot.position.X, 0.0f, player->ybot.position.Z);
+            const HMM_Vec3 plant_ankle = HMM_SubV3(
+                HMM_V3(player->ybot.ankle[plant_foot].X, 0.0f, player->ybot.ankle[plant_foot].Z),
+                body);
+            probe.kick_frames++;
+            probe.max_ankle_y = fmaxf(probe.max_ankle_y,
+                                      fmaxf(player->ybot.ankle[0].Y, player->ybot.ankle[1].Y));
+            if (!plant_seen) {
+                plant_start = plant_ankle;
+                plant_seen = true;
+            } else {
+                probe.plant_max_move = fmaxf(probe.plant_max_move,
+                                             HMM_LenV3(HMM_SubV3(plant_ankle, plant_start)));
+            }
             probe.plant_dist = fminf(probe.plant_dist, HMM_LenV3(HMM_SubV3(
                 HMM_V3(player->ybot.ankle[plant_foot].X, 0.0f, player->ybot.ankle[plant_foot].Z),
                 HMM_V3(ball->pos.X, 0.0f, ball->pos.Z))));
@@ -983,25 +1039,32 @@ int player_ctrl_selftest(void) {
                                                         HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f));
         const float strike_time = FS_PLAYER_KICK_TIME * FS_PLAYER_KICK_STRIKE_PHASE;
         snprintf(detail, sizeof(detail),
-                 "strike at %.3f s (kick %.2f s, strike phase %.2f -> %.3f s), plant %.2f m, "
-                 "foot %.2f m, bone error %.5f m, lean %.2f rad",
+                 "strike at %.3f s (kick %.2f s, strike phase %.2f -> %.3f s), plant %.2f m "
+                 "(moved %.3f m), foot %.2f m, highest ankle %.2f m, bone error %.5f m, lean %.2f rad",
                  (double)pr.strike_delay, FS_PLAYER_KICK_TIME, FS_PLAYER_KICK_STRIKE_PHASE,
-                 (double)strike_time, (double)pr.plant_dist, (double)pr.foot_dist,
+                 (double)strike_time, (double)pr.plant_dist, (double)pr.plant_max_move,
+                 (double)pr.foot_dist, (double)pr.max_ankle_y,
                  (double)pr.worst_bone_error, (double)pr.max_lean);
         printf("     %s\n", detail);
         player_check(&ctx, pr.launched, "a kick within reach launches the ball");
         player_check(&ctx, (pr.strike_delay > 0.05f) &&
                            (fabsf(pr.strike_delay - strike_time) < 0.04f),
                      "the ball is struck at the animation's strike phase, not at release");
-        player_check(&ctx, (pr.plant_dist > 0.20f) && (pr.plant_dist < 0.48f),
+        player_check(&ctx, (pr.plant_dist > 0.20f) && (pr.plant_dist < 0.55f),
                      "the plant foot is placed beside the ball");
+        /* regression guards for "both feet kick at once" and "feet up to hip height" */
+        player_check(&ctx, pr.plant_max_move < 0.12f,
+                     "only the kicking leg swings (the plant foot stays planted)");
+        player_check(&ctx, pr.max_ankle_y < 0.45f,
+                     "no foot is lifted towards hip height during a kick");
         player_check(&ctx, pr.foot_dist < 0.30f, "the kicking foot sweeps through the ball");
         player_check(&ctx, pr.worst_bone_error < 2e-3f,
                      "the kick pose never stretches a bone (reach clamp holds)");
         player_check(&ctx, pr.max_lean > 0.02f, "the torso counter-leans through the kick");
     }
 
-    /* 14) a kick only lands when the ball is within kicking reach */
+    /* 14) a kick is only attempted when the ball is within kicking reach: an
+           out-of-range press must not make the player swing at nothing */
     {
         const fs_kick_probe_t far_kick = fs_player_probe_kick(&ball, &player, FS_KICK_PASS,
                                                               0.30f, 0.0f, 0.0f, false,
@@ -1009,8 +1072,14 @@ int player_ctrl_selftest(void) {
         const fs_kick_probe_t near_kick = fs_player_probe_kick(&ball, &player, FS_KICK_PASS,
                                                                0.30f, 0.0f, 0.0f, false,
                                                                HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f));
-        player_check(&ctx, !far_kick.launched, "a kick whiffs when the ball is out of reach");
-        player_check(&ctx, near_kick.launched, "the same kick lands when the ball is at the feet");
+        snprintf(detail, sizeof(detail),
+                 "out-of-range press: %d kick frames, ball launched %s | in-range press: %d frames",
+                 far_kick.kick_frames, far_kick.launched ? "yes" : "no", near_kick.kick_frames);
+        printf("     %s\n", detail);
+        player_check(&ctx, !far_kick.launched && (far_kick.kick_frames == 0),
+                     "an out-of-range kick is not attempted at all (no swing, no launch)");
+        player_check(&ctx, near_kick.launched && (near_kick.kick_frames > 0),
+                     "the same kick lands when the ball is at the feet");
     }
 
     printf("    %d checks, %d failures\n", ctx.checks, ctx.failures);

@@ -263,7 +263,9 @@ static float fs_ybot_crouch(const fs_ybot_t* bot) {
 }
 
 static float fs_ybot_pelvis_height(const fs_ybot_t* bot) {
-    return FS_YBOT_PELVIS_HEIGHT - fs_ybot_crouch(bot) + fs_ybot_bob(bot);
+    /* the kick crouch is what lets the standing leg plant beside the ball and the
+       kicking leg sweep through it without either being clamped at full reach */
+    return FS_YBOT_PELVIS_HEIGHT - fs_ybot_crouch(bot) + fs_ybot_bob(bot) - bot->kick_crouch;
 }
 
 /*
@@ -485,7 +487,12 @@ static void ybot_solve_pose(fs_ybot_t* bot, HMM_Vec3 look_target, float dt) {
            the leg needs at the end of stance, which is what keeps the shin from
            being clamped straight. */
         float ankle_y = FS_YBOT_ANKLE_HEIGHT;
-        {
+        if (bot->kick_active) {
+            /* the kick pose sets the ankle heights itself; applying the gait's
+               toe-off roll floor on top lifted the striking and plant feet off
+               the ground mid-kick */
+            ankle_y = bot->feet[i].position.Y;
+        } else {
             const HMM_Vec3 flat_hip = HMM_V3(bot->hip[i].X, 0.0f, bot->hip[i].Z);
             const HMM_Vec3 flat_foot = HMM_V3(bot->feet[i].position.X, 0.0f, bot->feet[i].position.Z);
             const float trail = HMM_LenV3(HMM_SubV3(flat_hip, flat_foot));
@@ -677,6 +684,7 @@ void ybot_update(fs_ybot_t* bot, const fs_ybot_cmd_t* cmd, float dt, HMM_Vec3 lo
     bot->kick_point = cmd->kick_point;
     bot->kick_plant = cmd->kick_plant;
     bot->kick_lean = cmd->kick_lean;
+    bot->kick_crouch = cmd->kick_crouch;
     ybot_update_gait(bot, dt);
     ybot_solve_pose(bot, look_target, dt);
 }

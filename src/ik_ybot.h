@@ -137,6 +137,7 @@ typedef struct fs_ybot_cmd_t {
     HMM_Vec3 kick_point;        /* kicking foot ankle target */
     HMM_Vec3 kick_plant;        /* plant foot ankle target */
     float kick_lean;            /* rad, torso counter-lean away from the ball */
+    float kick_crouch;          /* m, extra pelvis drop so the legs can reach */
 } fs_ybot_cmd_t;
 
 typedef struct fs_ybot_foot_t {
@@ -178,6 +179,7 @@ typedef struct fs_ybot_t {
     HMM_Vec3 kick_point;
     HMM_Vec3 kick_plant;
     float kick_lean;
+    float kick_crouch;
 
     /* solved pose (public so the debug overlay can draw IK targets and poles) */
     HMM_Vec3 pelvis;
