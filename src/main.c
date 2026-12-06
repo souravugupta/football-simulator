@@ -583,7 +583,7 @@ static void app_init(void) {
     }
     app_camera_recentre();
 
-    printf("[app] Football Simulator -- Milestone 4 (gamepad bridge + Y-Bot IK + dribble/trap)\n");
+    printf("[app] Football Simulator -- Milestone 5 (FullControl: dribble, first touch, passing, crosses, shooting)\n");
     printf("[app] fixed timestep: %.1f Hz | camera: Q/E orbit, Z/X zoom, C/V tilt, R recentre\n",
            1.0f / FS_FIXED_DT);
     printf("[app] player: WASD/arrows move, SPACE sprint, LEFT CTRL close control\n");
@@ -797,7 +797,7 @@ sapp_desc sokol_main(int argc, char* argv[]) {
         .height = 720,
         .sample_count = 4,
         .high_dpi = true,
-        .window_title = "Football Simulator - PES 2013 FullControl prototype (Milestone 1)",
+        .window_title = "Football Simulator - PES 2013 FullControl prototype (Milestone 5)",
         .logger.func = fs_log,
     };
 }
