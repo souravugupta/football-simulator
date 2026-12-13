@@ -40,6 +40,7 @@ const fs_kick_profile_t FS_KICK_PROFILES[FS_KICK_KIND_COUNT] = {
     [FS_KICK_CROSS]   = { "cross",       12.0f, 24.0f, 0.3142f, 0.5585f, FS_ELEV_POWER,   15.0f, 120.0f },
     [FS_KICK_SHOT]    = { "driven shot", 18.0f, 33.0f, 0.0349f, 0.2094f, FS_ELEV_POWER,   20.0f,   0.0f },
     [FS_KICK_FINESSE] = { "finesse shot",12.0f, 26.0f, 0.1047f, 0.2618f, FS_ELEV_POWER,   10.0f, 110.0f },
+    [FS_KICK_CHIP]    = { "chip",         14.0f, 21.0f, 0.5236f, 0.7330f, FS_ELEV_POWER,  -30.0f,   0.0f },
 };
 
 const char* player_kick_name(fs_kick_kind_t kind) {
@@ -461,6 +462,8 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
             fs_kick_kind_t kind = player->charge_kind;
             if ((kind == FS_KICK_SHOT) && cmd->close_control) {
                 kind = FS_KICK_FINESSE;   /* R2 held through the shot */
+            } else if ((kind == FS_KICK_SHOT) && cmd->loft_modifier) {
+                kind = FS_KICK_CHIP;      /* L2 held through the shot */
             }
             fs_player_start_kick(player, kind, aim, player->power, deflect, curl);
             player->charge_kind = FS_KICK_NONE;
@@ -698,6 +701,7 @@ static fs_kick_probe_t fs_player_probe_kick(fs_ball_t* ball, fs_player_t* player
         case FS_KICK_THROUGH: cmd.through_ball = true; break;
         case FS_KICK_CROSS:   cmd.cross_loft = true;   break;
         case FS_KICK_SHOT:    cmd.shoot = true;        break;
+        case FS_KICK_CHIP:    cmd.shoot = true;        cmd.loft_modifier = true; break;
         default: break;
     }
     const int hold_steps = (int)(hold_time / dt);
@@ -1110,6 +1114,21 @@ int player_ctrl_selftest(void) {
         player_check(&ctx, fin.speed <= (FS_KICK_PROFILES[FS_KICK_FINESSE].speed_max + 0.1f),
                      "the finesse shot is capped below the driven shot's power");
         player_check(&ctx, fabsf(fin.sidespin) > 50.0f, "the finesse shot curls (high sidespin)");
+    }
+
+    /* 12b) L2 turns a shot into a chip: high, slow, backspin */
+    {
+        const HMM_Vec3 front = HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f);
+        const fs_kick_probe_t chip = fs_player_probe_kick(&ball, &player, FS_KICK_CHIP,
+                                                         0.75f, 1.0f, 0.0f, false, front);
+        snprintf(detail, sizeof(detail), "chip: %.1f m/s at %.1f deg, topspin %.0f rad/s",
+                 (double)chip.speed, (double)RadToDeg(chip.elevation), (double)chip.topspin);
+        printf("     %s\\n", detail);
+        player_check(&ctx, chip.launched, "L2 turns a shot into a chip");
+        player_check(&ctx, RadToDeg(chip.elevation) >= 30.0f, "the chip is lofted 30 deg or more");
+        player_check(&ctx, chip.speed < (FS_KICK_PROFILES[FS_KICK_SHOT].speed_max - 5.0f),
+                     "the chip is slower than a driven shot");
+        player_check(&ctx, chip.topspin < 0.0f, "the chip carries backspin so it sits up");
     }
 
     /* 13) strike synchronisation, plant-foot placement and the kick pose */

@@ -97,6 +97,7 @@ typedef enum fs_kick_kind_t {
     FS_KICK_CROSS,      /* B / Circle   : high, curled by the wind-up         */
     FS_KICK_SHOT,       /* X / Square   : driven, elevation from the pull-back*/
     FS_KICK_FINESSE,    /* X + R2      : controlled, reduced power, curled    */
+    FS_KICK_CHIP,       /* X + L2      : high, slow, backspin over a keeper */
     FS_KICK_KIND_COUNT
 } fs_kick_kind_t;
 
@@ -131,6 +132,7 @@ typedef struct fs_player_cmd_t {
     bool  through_ball;         /* Y / Triangle -- through ball      */
     bool  cross_loft;           /* B / Circle  -- lofted pass / cross */
     bool  shoot;                /* X / Square  -- manual shot        */
+    bool  loft_modifier;        /* L2 / O      -- chip modifier      */
 } fs_player_cmd_t;
 
 /* Public player state. The ybot is embedded; the ball is shared (not owned). */

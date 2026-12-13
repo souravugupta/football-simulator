@@ -299,6 +299,8 @@ static fs_player_cmd_t app_build_command(void) {
     cmd.through_ball = g_app.input.through_ball || fs_key(SAPP_KEYCODE_K);
     cmd.cross_loft = g_app.input.cross_loft || fs_key(SAPP_KEYCODE_L);
     cmd.shoot = g_app.input.shoot || fs_key(SAPP_KEYCODE_I);
+    cmd.loft_modifier = (g_app.input.manual_modifier > FS_INPUT_TRIGGER_THRESHOLD) ||
+                        fs_key(SAPP_KEYCODE_O);
     if (g_app.demo_mode) {
         /* charge a shot for 0.5 s every 3 s so the kick path runs hands-free */
         cmd.shoot = fmodf(g_app.demo_time, 3.0f) < 0.5f;
