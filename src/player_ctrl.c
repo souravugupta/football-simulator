@@ -38,8 +38,8 @@ const fs_kick_profile_t FS_KICK_PROFILES[FS_KICK_KIND_COUNT] = {
     [FS_KICK_PASS]    = { "ground pass", 10.0f, 24.0f, 0.0000f, 0.0524f, FS_ELEV_POWER,   25.0f,   0.0f },
     [FS_KICK_THROUGH] = { "through ball", 9.0f, 18.0f, 0.0349f, 0.0873f, FS_ELEV_POWER,  -70.0f,   0.0f },
     [FS_KICK_CROSS]   = { "cross",       12.0f, 24.0f, 0.3142f, 0.5585f, FS_ELEV_POWER,   15.0f, 120.0f },
-    [FS_KICK_SHOT]    = { "shot",        16.0f, 33.0f, 0.0349f, 0.3840f, FS_ELEV_DEFLECT, 20.0f,   0.0f },
-    [FS_KICK_FINESSE] = { "finesse shot",12.0f, 26.0f, 0.1047f, 0.3142f, FS_ELEV_DEFLECT, 10.0f, 110.0f },
+    [FS_KICK_SHOT]    = { "driven shot", 18.0f, 33.0f, 0.0349f, 0.2094f, FS_ELEV_POWER,   20.0f,   0.0f },
+    [FS_KICK_FINESSE] = { "finesse shot",12.0f, 26.0f, 0.1047f, 0.2618f, FS_ELEV_POWER,   10.0f, 110.0f },
 };
 
 const char* player_kick_name(fs_kick_kind_t kind) {
@@ -1092,8 +1092,8 @@ int player_ctrl_selftest(void) {
                      "cross: 18-32 degrees of loft");
         player_check(&ctx, (shot.speed >= 16.0f) && (shot.speed <= 33.0f),
                      "manual shot: 16-33 m/s");
-        player_check(&ctx, RadToDeg(shot.elevation) > RadToDeg(pass.elevation) + 10.0f,
-                     "a full-power shot rises well above a pass");
+        player_check(&ctx, RadToDeg(shot.elevation) < 15.0f,
+                     "the driven shot stays under 15 degrees");
     }
 
     /* 12) the R2 finesse shot trades power for curl */
