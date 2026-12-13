@@ -42,6 +42,13 @@
 #define FS_YBOT_HIP_HALF_WIDTH      0.090f
 #define FS_YBOT_SHOULDER_HALF_WIDTH 0.180f
 #define FS_YBOT_ANKLE_HEIGHT        0.090f  /* ankle target height above turf */
+/* RENDER ONLY. The IK ankle must stay this high: the stance toe-off roll raises it
+   further, and that lift is what gives the leg its horizontal reach. The drawn foot
+   is pivoted at the toe instead so its sole stays on the turf through the whole of
+   stance. Nothing here lowers the IK target, the foothold state or the ball contact
+   blend. */
+#define FS_YBOT_FOOT_POSE_BAND      0.240f  /* m of authored target lift at which a
+                                               posed (kick or touch) foot is drawn free */
 
 /* ---- gait / locomotion tuning ---- */
 #define FS_YBOT_JOG_SPEED           4.6f    /* m/s */

@@ -596,6 +596,41 @@ static void ybot_solve_pose(fs_ybot_t* bot, HMM_Vec3 look_target, float dt) {
 /* -------------------------------------------------------------------------------
    Render instance construction
    ------------------------------------------------------------------------------- */
+/* -------------------------------------------------------------------------------
+   Drawn foot points (render only)
+
+   The stance toe-off roll lifts the IK ankle by up to FS_YBOT_TOE_OFF_LIFT and the
+   swing arc lifts it again by up to FS_YBOT_STEP_HEIGHT, and those two bands
+   overlap, so the ankle height alone cannot tell contact from flight. The gait holds
+   the answer: feet[i].swinging and swing_t. Drawing the capsule straight from the
+   ankle made the whole foot ride up with it, so both feet sat more than 2 cm above
+   the turf in roughly 73 percent of jog frames, which read as hovering.
+
+   The drawn foot therefore pivots at the toe: the toe joint is pinned to
+   FS_YBOT_FOOT_RADIUS, which puts the capsule sole exactly on the turf, while the
+   heel rises with the ankle (a real push-off). The pin is released through the swing
+   with the shape of the swing arc itself, 1 - sin(pi * swing_t), so it is continuous
+   at lift-off and at landing and never pops. A posed foot (kick or touch) authors its
+   own height, so it is released by that height instead.
+
+   Nothing here moves the IK target, the foothold state or the ball contact blend.
+   ------------------------------------------------------------------------------- */
+static void fs_ybot_foot_render_points(const fs_ybot_t* bot, int i,
+                                       HMM_Vec3* out_heel, HMM_Vec3* out_toe) {
+    const HMM_Vec3 heel = HMM_AddV3(bot->ankle[i],
+                                    HMM_MulV3F(bot->facing_dir, -FS_YBOT_HEEL_BACK));
+    const HMM_Vec3 toe = bot->toe[i];
+    /* how airborne the foot is drawn: 0 = sole on the turf, 1 = free */
+    const float authored = fmaxf(bot->foot_target[i].Y - FS_YBOT_ANKLE_HEIGHT, 0.0f);
+    const float pose_air = ClampF(authored / FS_YBOT_FOOT_POSE_BAND, 0.0f, 1.0f);
+    const float swing_air = bot->feet[i].swinging
+                          ? sinf(FS_PI * ClampF(bot->feet[i].swing_t, 0.0f, 1.0f))
+                          : 0.0f;
+    const float contact = 1.0f - fmaxf(pose_air, ClampF(swing_air, 0.0f, 1.0f));
+    *out_heel = heel;
+    *out_toe = HMM_V3(toe.X, LerpF(toe.Y, FS_YBOT_FOOT_RADIUS, contact), toe.Z);
+}
+
 void ybot_build_render(const fs_ybot_t* bot, fs_rig_render_t* out) {
     if ((bot == NULL) || (out == NULL)) {
         return;
@@ -618,9 +653,6 @@ void ybot_build_render(const fs_ybot_t* bot, fs_rig_render_t* out) {
 
     for (int i = 0; i < 2; i++) {
         const bool is_left = (i == 0);
-        const HMM_Vec3 heel = HMM_AddV3(bot->ankle[i],
-                                        HMM_MulV3F(bot->facing_dir, -FS_YBOT_HEEL_BACK));
-
         out->parts[n].part = is_left ? FS_RIG_PART_UPPER_ARM_L : FS_RIG_PART_UPPER_ARM_R;
         out->parts[n].model = fs_bone_matrix(bot->shoulder[i], bot->elbow[i]);
         n++;
@@ -633,8 +665,11 @@ void ybot_build_render(const fs_ybot_t* bot, fs_rig_render_t* out) {
         out->parts[n].part = is_left ? FS_RIG_PART_CALF_L : FS_RIG_PART_CALF_R;
         out->parts[n].model = fs_bone_matrix(bot->knee[i], bot->ankle[i]);
         n++;
+        HMM_Vec3 foot_heel;
+        HMM_Vec3 foot_toe;
+        fs_ybot_foot_render_points(bot, i, &foot_heel, &foot_toe);
         out->parts[n].part = is_left ? FS_RIG_PART_FOOT_L : FS_RIG_PART_FOOT_R;
-        out->parts[n].model = fs_bone_matrix(heel, bot->toe[i]);
+        out->parts[n].model = fs_bone_matrix(foot_heel, foot_toe);
         n++;
     }
     out->count = n;
@@ -847,6 +882,72 @@ int ik_ybot_selftest(void) {
                    "jog speed converges to the configured maximum");
         ybot_check(&failures, (bot.position.X > 15.0f) && (bot.position.X < 32.0f),
                    "distance covered matches the gait speed");
+    }
+
+    /* 3b) the DRAWN foot must reach the grass.
+       The stance toe-off roll lifts the IK ankle by up to FS_YBOT_TOE_OFF_LIFT (that
+       lift is what gives the leg its horizontal reach) and the swing arc lifts it
+       again, so those bands overlap and the drawn capsule used to ride up with the
+       ankle: the mannequin floated with both feet more than 2 cm above the turf in
+       about 73 percent of jog frames. The renderer now pivots the drawn foot at the
+       toe, pinned by the gait plant/swing state, so this checks the DRAWN points
+       rather than the IK target. */
+    {
+        fs_ybot_t bot;
+        const float step = 1.0f / 120.0f;
+        fs_ybot_cmd_t run = { .move_x = 1.0f, .move_y = 0.0f, .sprint = false };
+        float grounded_jog = 0.0f;
+        float grounded_sprint = 0.0f;
+        float min_sole = 1e9f;
+        float max_sole = 0.0f;
+        float max_pitch = 0.0f;
+        for (int pass = 0; pass < 2; pass++) {
+            ybot_init(&bot, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f);
+            int frames = 0;
+            int grounded = 0;
+            for (int i = 0; i < 1200; i++) {
+                ybot_update(&bot, &run, step, ball);
+                if (i < 240) {
+                    continue;
+                }
+                float lowest = 1e9f;
+                for (int f = 0; f < 2; f++) {
+                    HMM_Vec3 heel;
+                    HMM_Vec3 toe;
+                    fs_ybot_foot_render_points(&bot, f, &heel, &toe);
+                    const float sole = fminf(heel.Y, toe.Y) - FS_YBOT_FOOT_RADIUS;
+                    lowest = fminf(lowest, sole);
+                    min_sole = fminf(min_sole, sole);
+                    max_sole = fmaxf(max_sole, sole);
+                    max_pitch = fmaxf(max_pitch, atan2f(fmaxf(heel.Y - toe.Y, 0.0f),
+                                                         FS_YBOT_HEEL_BACK +
+                                                         FS_YBOT_TOE_FORWARD));
+                }
+                if (lowest <= 0.015f) {
+                    grounded++;
+                }
+                frames++;
+            }
+            const float pct = 100.0f * (float)grounded / (float)frames;
+            if (pass == 0) {
+                grounded_jog = pct;
+            } else {
+                grounded_sprint = pct;
+            }
+            run.sprint = true;   /* the second pass sprints: a real flight phase is fine */
+        }
+        snprintf(detail, sizeof(detail),
+                 "drawn sole: on the turf in %.1f%% of jog frames, %.1f%% of sprint frames;"
+                 " sole range %+.3f..%.3f m, peak toe-off pitch %.1f deg",
+                 grounded_jog, grounded_sprint, min_sole, max_sole, RadToDeg(max_pitch));
+        printf("     %s\\n", detail);
+        ybot_check(&failures, grounded_jog >= 55.0f,
+                   "the drawn sole is down in a clear majority of jog frames");
+        ybot_check(&failures, grounded_sprint >= 50.0f,
+                   "a drawn foot is down for most of a sprint cycle");
+        ybot_check(&failures, max_sole > 0.05f, "the drawn swing foot still leaves the ground");
+        ybot_check(&failures, min_sole > -0.005f, "no drawn sole is pushed through the turf");
+        ybot_check(&failures, min_sole <= 0.005f, "the drawn sole actually reaches the turf");
     }
 
     /* 4) sprint is faster, and a hard turn banks the body into the curve */
