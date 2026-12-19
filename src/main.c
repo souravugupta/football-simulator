@@ -290,10 +290,10 @@ static fs_player_cmd_t app_build_command(void) {
         /* scripted run: a slow circle so the gait can be judged hands-free, plus
            a periodic charged shot so the kick animation and the power-gauge /
            aim-indicator feedback are exercised too */
-        stick_x = sinf(g_app.demo_time * 0.55f);
-        stick_y = cosf(g_app.demo_time * 0.55f);
-        sprint = false;
-        close_control = false;
+        const float orbit = (fmodf(g_app.demo_time, 6.0f) < 3.0f) ? 0.12f : 0.55f;
+        stick_x = sinf(g_app.demo_time * orbit);
+        stick_y = cosf(g_app.demo_time * orbit);
+        close_control = (fmodf(g_app.demo_time, 6.0f) < 3.0f);   /* dribble phase: R2 */
     }
 
     /* camera-relative -> world intent (the camera looks along -forward) */
@@ -318,8 +318,10 @@ static fs_player_cmd_t app_build_command(void) {
     cmd.loft_modifier = (g_app.input.manual_modifier > FS_INPUT_TRIGGER_THRESHOLD) ||
                         fs_key(SAPP_KEYCODE_O);
     if (g_app.demo_mode) {
-        /* charge a shot for 0.5 s every 3 s so the kick path runs hands-free */
-        cmd.shoot = fmodf(g_app.demo_time, 3.0f) < 0.5f;
+        /* 6 s cycle: 3 s of sustained dribbling (the ball is left alone, so the stride
+           taps have to keep up), then a charge and a shot */
+        const float phase6 = fmodf(g_app.demo_time, 6.0f);
+        cmd.shoot = (phase6 > 3.0f) && (phase6 < 3.5f);
     }
     return cmd;
 }
@@ -490,7 +492,7 @@ static void app_update(float dt) {
         /* the scripted run circles away from the centre spot, so the ball is
            placed at the player's feet at the start of each kick cycle: the
            charge, the strike and the follow-through all get exercised */
-        if (fmodf(g_app.demo_time, 3.0f) < 0.05f) {
+        if (fmodf(g_app.demo_time, 6.0f) < 0.05f) {
             const HMM_Vec3 front = HMM_AddV3(g_app.player.ybot.position,
                                              HMM_MulV3F(g_app.player.ybot.facing_dir, 0.45f));
             physics_ball_reset(&g_app.ball, HMM_V3(front.X, FS_BALL_RADIUS, front.Z));
@@ -564,6 +566,9 @@ static void app_update(float dt) {
                ball->vel.X, ball->vel.Y, ball->vel.Z, HMM_LenV3(ball->vel),
                ball->omega.X, ball->omega.Y, ball->omega.Z, HMM_LenV3(ball->omega),
                ball->bounce_count, ball->at_rest ? " (at rest)" : "");
+        printf("[ball] distance %.2f m height %.2f speed %.2f m/s\\n",
+               HMM_LenV3(HMM_SubV3(g_app.ball.pos, g_app.player.ybot.position)),
+               g_app.ball.pos.Y, HMM_LenV3(g_app.ball.vel));
         printf("[bot] pos(%.1f %.1f) speed %.2f m/s facing %.0f deg gait %.2f steps L%d/R%d lean %.1f deg%s\n",
                g_app.player.ybot.position.X, g_app.player.ybot.position.Z, g_app.player.ybot.speed,
                RadToDeg(g_app.player.ybot.facing_yaw), g_app.player.ybot.gait_phase,
