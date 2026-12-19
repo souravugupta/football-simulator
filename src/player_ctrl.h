@@ -39,6 +39,10 @@
 #define FS_PLAYER_KNOCK_ON_WINDOW     0.35f   /* s: double-tap R1 window     */
 #define FS_PLAYER_TRAP_REACH          1.10f   /* m: can trap balls this close */
 #define FS_PLAYER_TRAP_SPEED_MIN      3.00f   /* m/s: ball must be this fast */
+/* Aerial control: a first touch on a ball above this height is cushioned against the
+   body (chest/knee) instead of being trapped on the ground. */
+#define FS_PLAYER_AERIAL_MIN_HEIGHT   0.35f   /* m */
+#define FS_PLAYER_AERIAL_KEEP_H       0.10f   /* fraction of horizontal pace kept */
 /* A ball only counts as *incoming* if it is closing on the player at least this
    fast. Without it the player's own dribble tap (which leaves the ball moving
    faster than 3 m/s, just ahead of him) would be mistaken for a pass and
@@ -197,6 +201,7 @@ typedef struct fs_player_t {
     float       kick_height;      /* m: ball height at the strike (volley)       */
     float       kick_lean;        /* torso counter-lean for this kick            */
     float       kick_crouch;      /* smoothed pelvis drop (loaded during wind-up) */
+    int         aerial_controls;  /* balls cushioned out of the air */
 
     /* diagnostics, also used by the self test */
     int         kicks_taken;

@@ -212,6 +212,23 @@ static void fs_player_first_touch(fs_player_t* p, const fs_player_cmd_t* cmd) {
     if (speed < 1e-4f) {
         return;
     }
+
+    /* Aerial control: a ball arriving above knee height is cushioned against the body
+       rather than trapped on the ground. The horizontal pace is killed (a chest or thigh
+       control does not redirect the ball) and it is left to drop at the feet, where the
+       ordinary dribble takes over. */
+    if (p->ball->pos.Y > FS_PLAYER_AERIAL_MIN_HEIGHT) {
+        HMM_Vec3 cushioned = HMM_MulV3F(p->ball->vel, FS_PLAYER_AERIAL_KEEP_H);
+        cushioned.Y = fminf(p->ball->vel.Y, 0.0f);   /* never add lift */
+        p->ball->vel = cushioned;
+        p->ball->omega = HMM_MulV3F(p->ball->omega, 0.3f);
+        p->aerial_controls++;
+        fs_player_begin_contact(p);
+        p->tap_pending = false;
+        p->trapping = true;
+        p->trap_timer = 0.35f;
+        return;
+    }
     const HMM_Vec3 incoming = HMM_MulV3F(vel, 1.0f / speed);
 
     HMM_Vec3 stick = HMM_V3(cmd->move_x, 0.0f, cmd->move_y);
@@ -1424,6 +1441,35 @@ int player_ctrl_selftest(void) {
         printf("     %s\\n", detail);
         player_check(&ctx, vp.kick_height > 0.5f, "an airborne ball is struck at its height");
         player_check(&ctx, top > 0.5f, "the kicking foot rises to a chest-high ball");
+    }
+
+    /* 20) aerial control: a ball arriving at chest height is cushioned out of the air */
+    {
+        fs_ball_t ab;
+        fs_player_t ap;
+        fs_player_cmd_t ac;
+        const float adt = 1.0f / 120.0f;
+        const fs_ball_params_t aparams = physics_ball_default_params();
+        physics_ball_reset(&ab, HMM_V3(1.60f, 1.00f, 0.0f));
+        ab.vel = HMM_V3(-6.0f, 0.0f, 0.0f);
+        player_init(&ap, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f, &ab);
+        memset(&ac, 0, sizeof(ac));
+        ab.at_rest = false;   /* reset leaves the ball sleeping */
+        float after = 0.0f;
+        for (int i = 0; i < 240; i++) {
+            player_update(&ap, &ac, adt, ab.pos);
+            if ((ap.aerial_controls > 0) && (after == 0.0f)) {
+                after = HMM_LenV3(HMM_V3(ab.vel.X, 0.0f, ab.vel.Z));
+            }
+            physics_ball_step(&ab, &aparams, adt);
+        }
+        snprintf(detail, sizeof(detail),
+                 "aerial control: %d control(s), horizontal pace 6.00 -> %.2f m/s, ball at "
+                 "x %.2f y %.2f",
+                 ap.aerial_controls, (double)after, (double)ab.pos.X, (double)ab.pos.Y);
+        printf("     %s\\n", detail);
+        player_check(&ctx, ap.aerial_controls == 1, "a chest-high ball is controlled");
+        player_check(&ctx, after < 2.5f, "aerial control kills the horizontal pace");
     }
     printf("    %d checks, %d failures\n", ctx.checks, ctx.failures);
     return ctx.failures;
