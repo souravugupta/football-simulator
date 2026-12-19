@@ -306,9 +306,12 @@ static void fs_player_start_kick(fs_player_t* p, fs_kick_kind_t kind,
     const float t_strike = FS_PLAYER_KICK_TIME * FS_PLAYER_KICK_STRIKE_PHASE;
     HMM_Vec3 ball_next = HMM_AddV3(p->ball->pos, HMM_MulV3F(p->ball->vel, t_strike));
     ball_next.Y = fmaxf(ball_next.Y - (0.5f * 9.81f * t_strike * t_strike), FS_BALL_RADIUS);
-    if ((ball_next.Y - FS_BALL_RADIUS) > FS_PLAYER_VOLLEY_MAX_HEIGHT) {
-        return;   /* above volley height: no swing (headers are not implemented yet) */
+    const float ball_height = ball_next.Y - FS_BALL_RADIUS;
+    if (ball_height > FS_PLAYER_HEADER_MAX_HEIGHT) {
+        return;   /* too high even for a header */
     }
+    p->kick_header = (ball_height > FS_PLAYER_HEADER_MIN_HEIGHT);
+    p->kick_jump = p->kick_header ? ClampF(ball_height - 1.50f, 0.0f, 0.40f) : 0.0f;
     const HMM_Vec3 ball_flat = HMM_V3(ball_next.X, 0.0f, ball_next.Z);
     /* the player moves before the strike too, so the intercept is judged relative to
        where the body will be; without this a ball dribbled at speed drifts out of reach */
@@ -371,9 +374,13 @@ static void fs_player_kick_strike(fs_player_t* p) {
     if (HMM_LenV3(HMM_SubV3(ball_flat, player_flat)) > FS_PLAYER_KICK_RADIUS) {
         return;   /* the ball rolled away: the kick whiffs */
     }
-    const float speed = LerpF(prof->speed_min, prof->speed_max,
-                              ClampF(p->kick_power, 0.0f, 1.0f));
-    const float elev = fs_player_kick_elevation(p->kick_kind, p->kick_power, p->kick_deflect);
+    float speed = LerpF(prof->speed_min, prof->speed_max, ClampF(p->kick_power, 0.0f, 1.0f));
+    float elev = fs_player_kick_elevation(p->kick_kind, p->kick_power, p->kick_deflect);
+    if (p->kick_header) {
+        /* a header redirects rather than strikes: softer, and it cannot balloon */
+        speed *= 0.60f;
+        elev = fminf(elev, 0.0873f);
+    }
     const float spin_side = prof->spin_side_max * ClampF(p->curl, -1.0f, 1.0f);
     const HMM_Vec3 from = p->ball->pos;
     physics_ball_launch(p->ball, from, HMM_AddV3(from, p->kick_aim),
@@ -398,6 +405,17 @@ static void fs_player_kick_targets(const fs_player_t* p, HMM_Vec3* out_kick,
     const HMM_Vec3 player = HMM_V3(p->ybot.position.X, 0.0f, p->ybot.position.Z);
     const HMM_Vec3 ball = HMM_AddV3(player, p->kick_ball);   /* body-relative anchor */
     const float strike = FS_PLAYER_KICK_STRIKE_PHASE;
+    if (p->kick_header) {
+        /* a header: both feet stay planted and the pelvis rises to meet the ball, so
+           there is no leg swing at all */
+        const HMM_Vec3 stance0 = HMM_AddV3(player, HMM_AddV3(HMM_MulV3F(left, 0.12f),
+                                                            HMM_MulV3F(aim, -0.05f)));
+        const HMM_Vec3 stance1 = HMM_AddV3(player, HMM_AddV3(HMM_MulV3F(left, -0.12f),
+                                                            HMM_MulV3F(aim, -0.05f)));
+        *out_kick = HMM_V3(stance0.X, FS_YBOT_ANKLE_HEIGHT, stance0.Z);
+        *out_plant = HMM_V3(stance1.X, FS_YBOT_ANKLE_HEIGHT, stance1.Z);
+        return;
+    }
 
     float offset;
     float lift;
@@ -527,6 +545,7 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
         }
         if (player->kick_timer >= FS_PLAYER_KICK_TIME) {
             player->kick_kind = FS_KICK_NONE;
+            player->kick_header = false;
             player->kick_lean = 0.0f;
         }
     }
@@ -639,6 +658,12 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
     ybot_cmd.kick_plant = HMM_V3(0.0f, 0.0f, 0.0f);
     ybot_cmd.kick_lean = player->kick_lean;
     ybot_cmd.kick_crouch = player->kick_crouch;
+    /* header rise: ramps in for the jump and decays once the kick ends */
+    {
+        const float jump_target = (kicking && player->kick_header) ? player->kick_jump : 0.0f;
+        player->kick_jump_cur += (jump_target - player->kick_jump_cur) * (1.0f - expf(-dt / 0.07f));
+    }
+    ybot_cmd.kick_jump = player->kick_jump_cur;
     if (kicking) {
         HMM_Vec3 kick_point;
         HMM_Vec3 kick_plant;
@@ -1441,6 +1466,32 @@ int player_ctrl_selftest(void) {
         printf("     %s\\n", detail);
         player_check(&ctx, vp.kick_height > 0.5f, "an airborne ball is struck at its height");
         player_check(&ctx, top > 0.5f, "the kicking foot rises to a chest-high ball");
+        /* the same ball a little higher is a header: the pelvis rises and the feet stay
+           planted instead of swinging at it */
+        physics_ball_reset(&vb, HMM_V3(0.45f, 1.80f, 0.0f));
+        player_init(&vp, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f, &vb);
+        memset(&vc, 0, sizeof(vc));
+        vc.shoot = true;
+        for (int i = 0; i < 30; i++) {
+            vb.pos = HMM_V3(0.45f, 1.80f, 0.0f);
+            vb.vel = HMM_V3(0.0f, 0.0f, 0.0f);
+            player_update(&vp, &vc, vdt, vb.pos);
+        }
+        vc.shoot = false;
+        bool saw_header = false;
+        float head_top = 0.0f;
+        for (int i = 0; i < 40; i++) {
+            vb.pos = HMM_V3(0.45f, 1.80f, 0.0f);
+            vb.vel = HMM_V3(0.0f, 0.0f, 0.0f);
+            player_update(&vp, &vc, vdt, vb.pos);
+            saw_header = saw_header || vp.kick_header;
+            head_top = fmaxf(head_top, vp.ybot.head.Y);
+        }
+        snprintf(detail, sizeof(detail), "header: recognised %d, head reaches %.2f m",
+                 (int)saw_header, (double)head_top);
+        printf("     %s\\n", detail);
+        player_check(&ctx, saw_header, "a ball above volley height is headed");
+        player_check(&ctx, head_top > 1.72f, "the head rises to meet a high ball");
     }
 
     /* 20) aerial control: a ball arriving at chest height is cushioned out of the air */

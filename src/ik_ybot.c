@@ -265,7 +265,7 @@ static float fs_ybot_crouch(const fs_ybot_t* bot) {
 static float fs_ybot_pelvis_height(const fs_ybot_t* bot) {
     /* the kick crouch is what lets the standing leg plant beside the ball and the
        kicking leg sweep through it without either being clamped at full reach */
-    return FS_YBOT_PELVIS_HEIGHT - fs_ybot_crouch(bot) + fs_ybot_bob(bot) - bot->kick_crouch;
+    return FS_YBOT_PELVIS_HEIGHT - fs_ybot_crouch(bot) + fs_ybot_bob(bot) - bot->kick_crouch + bot->kick_jump;
 }
 
 /*
@@ -735,6 +735,7 @@ void ybot_update(fs_ybot_t* bot, const fs_ybot_cmd_t* cmd, float dt, HMM_Vec3 lo
     bot->kick_plant = cmd->kick_plant;
     bot->kick_lean = cmd->kick_lean;
     bot->kick_crouch = cmd->kick_crouch;
+    bot->kick_jump = cmd->kick_jump;
     ybot_update_gait(bot, dt);
     ybot_solve_pose(bot, look_target, dt);
 }

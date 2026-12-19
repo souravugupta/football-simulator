@@ -81,6 +81,8 @@
                                                  foot's own hip, or no kick is
                                                  attempted at all (no crossed leg) */
 #define FS_PLAYER_VOLLEY_MAX_HEIGHT   1.60f   /* m: above this the ball is not struck */
+#define FS_PLAYER_HEADER_MIN_HEIGHT   1.35f   /* m: above this the ball is headed */
+#define FS_PLAYER_HEADER_MAX_HEIGHT   2.10f   /* m: above this nothing is attempted */
 #define FS_PLAYER_POWER_RING_RADIUS   0.62f   /* m: power gauge ring around the feet */
 #define FS_PLAYER_AIM_LINE_LENGTH     7.0f    /* m: base length of the aim indicator */
 #define FS_PLAYER_AIM_FADE_TIME       0.45f   /* s: how long the aim line lingers    */
@@ -199,6 +201,9 @@ typedef struct fs_player_t {
     float       kick_power;       /* power captured at release                   */
     float       kick_deflect;     /* stick deflection magnitude at release       */
     float       kick_height;      /* m: ball height at the strike (volley)       */
+    bool        kick_header;      /* the strike is a header, not a kick          */
+    float       kick_jump;        /* m, pelvis rise the header needs             */
+    float       kick_jump_cur;    /* m, smoothed pelvis rise                     */
     float       kick_lean;        /* torso counter-lean for this kick            */
     float       kick_crouch;      /* smoothed pelvis drop (loaded during wind-up) */
     int         aerial_controls;  /* balls cushioned out of the air */
