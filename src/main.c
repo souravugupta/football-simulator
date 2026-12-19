@@ -682,11 +682,24 @@ static void app_frame(void) {
                                (g_app.player.aim_fade > 0.0f) ||
                                (g_app.player.kick_kind != FS_KICK_NONE);
 
+    /* controls legend, bottom-left, always on */
+    const float hud_scale = 3.0f;
+    const float hud_line = 28.0f;
+    const float hud_y = (float)sapp_height() - (hud_line * 3.4f);
+    const HMM_Vec4 hud_ink = HMM_V4(0.95f, 0.97f, 1.0f, 1.0f);
+    renderer_hud_text(18.0f, hud_y, hud_scale,
+                      "MOVE WASD/ARROWS  SPRINT SPACE  CLOSE CTRL", hud_ink);
+    renderer_hud_text(18.0f, hud_y + hud_line, hud_scale,
+                      "PASS J  THROUGH K  CROSS L  SHOOT I  FINESSE I+R2  CHIP I+O", hud_ink);
+    renderer_hud_text(18.0f, hud_y + (hud_line * 2.0f), hud_scale,
+                      "AIM Q/E/T/G OR RIGHT STICK  KNOCK ON DOUBLE SPACE", hud_ink);
     renderer_draw(&(fs_frame_desc_t){
         .view_proj = view_proj,
         .cam_pos = cam->eye,
         .debug_overlay = g_app.debug_overlay,
         .show_feedback = show_feedback,
+        .screen_w = (float)sapp_width(),
+        .screen_h = (float)sapp_height(),
         .ball = {
             .pos = g_app.ball.pos,
             .orientation = g_app.ball.orientation,

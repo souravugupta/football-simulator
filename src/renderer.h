@@ -53,6 +53,7 @@ typedef struct fs_frame_desc_t {
     bool     debug_overlay;     /* the developer overlay (Tab / Select) */
     bool     show_feedback;     /* always-on gameplay feedback (M5: power gauge,
                                    aim indicator); drawn from the same line batch */
+    float    screen_w, screen_h; /* viewport size in pixels (HUD text) */
     fs_ball_render_t ball;
     fs_rig_render_t rig;        /* the procedural Y-Bot pose for this frame */
 } fs_frame_desc_t;
@@ -81,6 +82,9 @@ void renderer_debug_polyline(const HMM_Vec3* points, int count, HMM_Vec4 color);
 
 /* queue a small cross marker centred on `pos` */
 void renderer_debug_marker(HMM_Vec3 pos, float size, HMM_Vec4 color);
+
+/* queue HUD text in screen pixels (top-left origin); scale = pixel size of one cell */
+void renderer_hud_text(float x, float y, float scale, const char* text, HMM_Vec4 color);
 
 /* queue a 3-axis gizmo (useful for origin/aim/target visualisation) */
 void renderer_debug_axes(HMM_Vec3 origin, float size);

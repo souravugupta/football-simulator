@@ -202,6 +202,47 @@ typedef struct fs_line_vertex_t {
 _Static_assert(sizeof(fs_vs_params_t) == 128, "vs_params must be two float4x4 matrices");
 _Static_assert(sizeof(fs_fs_params_t) == 128, "fs_params must be 64 + 4*16 bytes");
 _Static_assert(sizeof(fs_line_vertex_t) == 16, "debug line vertex must be 16 bytes");
+/* -------------------------------------------------------------------------------
+   HUD text. A 3x5 bitmap font drawn as horizontal bars through the existing debug
+   line pipeline: no texture, no new pipeline, and it keeps the zero-asset rule.
+   Each glyph is 5 rows of 3 bits, stored row-major. Order: A-Z, 0-9, then - / + : .
+   ------------------------------------------------------------------------------- */
+#define FS_MAX_HUD_VERTS (16 * 1024)
+#define FS_HUD_GLYPH_COUNT 41
+static const char* const FS_HUD_GLYPHS[FS_HUD_GLYPH_COUNT] = {
+    "010101111101101", "110101110101110", "011100100100011", "110101101101110",   /* A B C D */
+    "111100110100111", "111100110100100", "011100101101011", "101101111101101",   /* E F G H */
+    "111010010010111", "001001001101010", "101101110101101", "100100100100111",   /* I J K L */
+    "101111111101101", "101111101101101", "010101101101010", "110101110100100",   /* M N O P */
+    "010101101110011", "110101110101101", "011100010001110", "111010010010010",   /* Q R S T */
+    "101101101101111", "101101101101010", "101101111111101", "101101010101101",   /* U V W X */
+    "101101010010010", "111001010100111", "111101101101111", "010110010010111",   /* Y Z 0 1 */
+    "110001010100111", "110001010001110", "101101111001001", "111100110001110",   /* 2 3 4 5 */
+    "011100110101010", "111001010010010", "010101010101010", "010101011001110",   /* 6 7 8 9 */
+    "000000111000000", "001001010100100", "000010111010000", "000010000010000",   /* - / + : */
+    "000000000000010",                                                             /* . */
+};
+static const char* fs_hud_glyph(char c) {
+    if ((c >= 0x61) && (c <= 0x7a)) {
+        c = (char)(c - 0x20);   /* lower case folds to upper */
+    }
+    if ((c >= 0x41) && (c <= 0x5a)) {
+        return FS_HUD_GLYPHS[c - 0x41];
+    }
+    if ((c >= 0x30) && (c <= 0x39)) {
+        return FS_HUD_GLYPHS[26 + (c - 0x30)];
+    }
+    switch (c) {
+        case 0x2d: return FS_HUD_GLYPHS[36];   /* - */
+        case 0x2f: return FS_HUD_GLYPHS[37];   /* / */
+        case 0x2b: return FS_HUD_GLYPHS[38];   /* + */
+        case 0x3a: return FS_HUD_GLYPHS[39];   /* : */
+        case 0x2e: return FS_HUD_GLYPHS[40];   /* . */
+        default:   return NULL;                /* space, unsupported */
+    }
+}
+static fs_line_vertex_t g_hud_lines[FS_MAX_HUD_VERTS];
+static int g_hud_num_verts;
 
 #define FS_SHADOW_SIZE      2048
 #define FS_MAX_VERTICES     (16 * 1024)
@@ -265,6 +306,7 @@ static struct {
     sg_view shadow_tex;
     sg_sampler shadow_smp;
     sg_buffer line_vbuf;
+    sg_buffer hud_vbuf;
     fs_mesh_t turf;
     fs_mesh_t props;
     fs_mesh_t ball;
@@ -855,6 +897,12 @@ void renderer_init(void) {
         .size = sizeof(g_debug_lines),
         .label = "debug-line-vertices",
     });
+    g_r.hud_vbuf = sg_make_buffer(&(sg_buffer_desc){
+        .usage = { .vertex_buffer = true, .write_transient = true },
+        .size = sizeof(g_hud_lines),
+        .label = "hud-line-vertices",
+    });
+    g_hud_num_verts = 0;
 
     g_debug_num_verts = 0;
     g_r.valid = true;
@@ -874,6 +922,53 @@ void renderer_shutdown(void) {
     }
 }
 
+
+/* Queues HUD text in screen pixels (top-left origin); `scale` is the pixel size of
+   one font cell. Each lit cell is drawn as `scale` horizontal bars, so a 3x5 cell
+   reads as a solid block through the same line pipeline the debug overlay uses. */
+void renderer_hud_text(float x, float y, float scale, const char* text, HMM_Vec4 color) {
+    if (text == NULL) {
+        return;
+    }
+    const uint8_t rgba[4] = {
+        (uint8_t)(ClampF(color.X, 0.0f, 1.0f) * 255.0f),
+        (uint8_t)(ClampF(color.Y, 0.0f, 1.0f) * 255.0f),
+        (uint8_t)(ClampF(color.Z, 0.0f, 1.0f) * 255.0f),
+        (uint8_t)(ClampF(color.W, 0.0f, 1.0f) * 255.0f),
+    };
+    const int px = (scale < 1.0f) ? 1 : (int)scale;
+    float pen = x;
+    for (const char* p = text; *p != 0; p++) {
+        const char* glyph = fs_hud_glyph(*p);
+        if (glyph != NULL) {
+            for (int row = 0; row < 5; row++) {
+                for (int col = 0; col < 3; col++) {
+                    if (glyph[(row * 3) + col] != 0x31) {
+                        continue;
+                    }
+                    const float x0 = pen + (float)(col * px);
+                    const float y0 = y + (float)(row * px);
+                    for (int s = 0; s < px; s++) {
+                        if (g_hud_num_verts + 2 > FS_MAX_HUD_VERTS) {
+                            return;
+                        }
+                        for (int end = 0; end < 2; end++) {
+                            fs_line_vertex_t* v = &g_hud_lines[g_hud_num_verts++];
+                            v->position[0] = x0 + ((end == 0) ? 0.0f : (float)px);
+                            v->position[1] = y0 + (float)s;
+                            v->position[2] = 0.0f;
+                            v->color[0] = rgba[0];
+                            v->color[1] = rgba[1];
+                            v->color[2] = rgba[2];
+                            v->color[3] = rgba[3];
+                        }
+                    }
+                }
+            }
+        }
+        pen += 4.0f * (float)px;
+    }
+}
 void renderer_debug_line(HMM_Vec3 a, HMM_Vec3 b, HMM_Vec4 color) {
     if (g_debug_num_verts + 2 > FS_MAX_DEBUG_VERTS) {
         return; /* silently drop: the overlay must never break the frame */
@@ -942,6 +1037,17 @@ void renderer_draw(const fs_frame_desc_t* frame) {
        being drawn or not */
     const int num_line_verts = g_debug_num_verts;
     g_debug_num_verts = 0;
+    const int hud_num_verts = g_hud_num_verts;
+    g_hud_num_verts = 0;
+    if (hud_num_verts > 0) {
+        sg_write_buffer_transient(&(sg_write_buffer_desc){
+            .src.data = {
+                .ptr = g_hud_lines,
+                .size = (size_t)hud_num_verts * sizeof(fs_line_vertex_t),
+            },
+            .dst.buffer = g_r.hud_vbuf,
+        });
+    }
 
     if (!g_r.valid || (frame == NULL)) {
         return;
@@ -1102,6 +1208,17 @@ void renderer_draw(const fs_frame_desc_t* frame) {
         sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = g_r.line_vbuf });
         sg_apply_uniforms(0, &(sg_range){ &vs_params, sizeof(vs_params) });
         sg_draw(0, num_line_verts, 1);
+    }
+
+    /* HUD text: the same line pipeline, drawn in screen pixels through an ortho
+       projection so the controls legend stays put on screen */
+    if (hud_num_verts > 0) {
+        vs_params.view_proj = HMM_Orthographic_RH_ZO(0.0f, frame->screen_w,
+                                                    frame->screen_h, 0.0f, -1.0f, 1.0f);
+        sg_apply_pipeline(g_r.pip_line);
+        sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = g_r.hud_vbuf });
+        sg_apply_uniforms(0, &(sg_range){ &vs_params, sizeof(vs_params) });
+        sg_draw(0, hud_num_verts, 1);
     }
 
     sg_end_pass();
