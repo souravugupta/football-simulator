@@ -268,6 +268,7 @@ static struct {
     fs_mesh_t turf;
     fs_mesh_t props;
     fs_mesh_t ball;
+    fs_mesh_t contact_disc;     /* contact patch under each planted foot */
     fs_mesh_t rig_meshes[FS_RIG_MESH_COUNT];
     sg_pixel_format color_format;
     sg_pixel_format depth_format;
@@ -500,6 +501,25 @@ static fs_mesh_t fs_build_ball(void) {
     return fs_create_mesh(&st, "mesh-ball");
 }
 
+/* A thin dark disc laid on the turf under a planted foot: the contact patch of the
+   boot. It is opaque and drawn with the pitch pipeline, so it needs no new pipeline
+   and no blending -- the vertex colour is just a darker shade of the turf. It reads
+   as ground contact and hides any residual gap under the drawn sole. */
+static fs_mesh_t fs_build_contact_disc(void) {
+    sshape_state_t st = fs_begin_shape();
+    sshape_build_cylinder(&st, &(sshape_cylinder_t){
+        .radius = 0.17f,
+        .height = 0.002f,
+        .slices = 20,
+        .stacks = 1,
+        .color = sshape_color_4f(FS_TURF_R * 0.70f, FS_TURF_G * 0.78f, FS_TURF_B * 0.70f, 1.0f),
+        .merge = true,
+        .transform = SshapeMat4FromHMM(HMM_Translate(HMM_V3(0.0f, 0.0f, 0.0f))),
+    });
+    assert(st.valid);
+    return fs_create_mesh(&st, "mesh-contact-disc");
+}
+
 /* capsule: cylinder body + two spherical caps, axis along +Y, centred on origin */
 static fs_mesh_t fs_build_capsule_mesh(float radius, float length, uint32_t color,
                                        const char* label) {
@@ -691,6 +711,7 @@ void renderer_init(void) {
     g_r.turf = fs_build_turf();
     g_r.props = fs_build_markings_and_goals();
     g_r.ball = fs_build_ball();
+    g_r.contact_disc = fs_build_contact_disc();
 
     /* Y-Bot rig meshes: shirt / shorts / skin / boots are baked into the vertex
        colours, which lets every part be drawn with the flat material mode */
@@ -1044,6 +1065,35 @@ void renderer_draw(const fs_frame_desc_t* frame) {
     /* the Y-Bot: one draw call per body part, all sharing the pitch pipeline */
     if (frame->rig.visible) {
         fs_draw_rig(&frame->rig, true, &vs_params, &fs_params);
+    }
+
+    /* contact patch: a dark disc under each foot that is actually on the turf */
+    if (frame->rig.visible) {
+        bool material_set = false;
+        for (int i = 0; i < frame->rig.count; i++) {
+            const fs_rig_part_t part = frame->rig.parts[i].part;
+            if ((part != FS_RIG_PART_FOOT_L) && (part != FS_RIG_PART_FOOT_R)) {
+                continue;
+            }
+            const HMM_Vec3 foot = HMM_V3(frame->rig.parts[i].model.Columns[3].X,
+                                         frame->rig.parts[i].model.Columns[3].Y,
+                                         frame->rig.parts[i].model.Columns[3].Z);
+            if (foot.Y > 0.11f) {
+                continue;   /* that foot is drawn airborne */
+            }
+            if (!material_set) {
+                fs_params.material = HMM_V4(0.0f, 0.0f, 0.0f, 0.0f);
+                sg_apply_uniforms(1, &(sg_range){ &fs_params, sizeof(fs_params) });
+                material_set = true;
+            }
+            vs_params.model = HMM_Translate(HMM_V3(foot.X, 0.003f, foot.Z));
+            sg_apply_uniforms(0, &(sg_range){ &vs_params, sizeof(vs_params) });
+            sg_apply_bindings(&(sg_bindings){ .vertex_buffers[0] = g_r.contact_disc.vbuf,
+                                              .index_buffer = g_r.contact_disc.ibuf,
+                                              .views[0] = g_r.shadow_tex,
+                                              .samplers[0] = g_r.shadow_smp });
+            sg_draw(g_r.contact_disc.base_element, g_r.contact_disc.num_elements, 1);
+        }
     }
 
     /* debug overlay + gameplay feedback (same line batch) */
