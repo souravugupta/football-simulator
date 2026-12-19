@@ -283,11 +283,21 @@ static float fs_player_kick_elevation(fs_kick_kind_t kind, float power, float de
    height when the ball was far away). */
 static void fs_player_start_kick(fs_player_t* p, fs_kick_kind_t kind,
                                  HMM_Vec3 aim, float power, float deflect, float curl) {
-    const HMM_Vec3 ball_flat = HMM_V3(p->ball->pos.X, 0.0f, p->ball->pos.Z);
-    const HMM_Vec3 player_flat = HMM_V3(p->ybot.position.X, 0.0f, p->ybot.position.Z);
-    if (HMM_LenV3(HMM_SubV3(ball_flat, player_flat)) > FS_PLAYER_KICK_RADIUS) {
-        return;   /* out of range: no swing, no animation */
+    /* Interception: the ball is struck FS_PLAYER_KICK_TIME * STRIKE_PHASE from now, so
+       judge and aim at where it will be then. Without this a ball arriving through the
+       air is struck while the foot is still swinging at where it used to be. */
+    const float t_strike = FS_PLAYER_KICK_TIME * FS_PLAYER_KICK_STRIKE_PHASE;
+    HMM_Vec3 ball_next = HMM_AddV3(p->ball->pos, HMM_MulV3F(p->ball->vel, t_strike));
+    ball_next.Y = fmaxf(ball_next.Y - (0.5f * 9.81f * t_strike * t_strike), FS_BALL_RADIUS);
+    if ((ball_next.Y - FS_BALL_RADIUS) > FS_PLAYER_VOLLEY_MAX_HEIGHT) {
+        return;   /* above volley height: no swing (headers are not implemented yet) */
     }
+    const HMM_Vec3 ball_flat = HMM_V3(ball_next.X, 0.0f, ball_next.Z);
+    /* the player moves before the strike too, so the intercept is judged relative to
+       where the body will be; without this a ball dribbled at speed drifts out of reach */
+    const HMM_Vec3 player_flat = HMM_AddV3(HMM_V3(p->ybot.position.X, 0.0f, p->ybot.position.Z),
+                                           HMM_MulV3F(HMM_V3(p->ybot.velocity.X, 0.0f,
+                                                             p->ybot.velocity.Z), t_strike));
     /* Which foot: the one on the ball's SIDE, so the striking leg never has to
        reach across the other one. The nearest foot only decides when the ball is
        dead ahead, where either leg is natural. */
@@ -326,6 +336,7 @@ static void fs_player_start_kick(fs_player_t* p, fs_kick_kind_t kind,
     p->kick_ball = HMM_SubV3(ball_flat, player_flat);
     p->kick_power = power;
     p->kick_deflect = deflect;
+    p->kick_height = fmaxf(ball_next.Y - FS_BALL_RADIUS, 0.0f);
     p->curl = curl;
     p->aim = aim;
     p->aim_fade = FS_PLAYER_AIM_FADE_TIME;
@@ -389,7 +400,7 @@ static void fs_player_kick_targets(const fs_player_t* p, HMM_Vec3* out_kick,
         lift = FS_PLAYER_KICK_FOLLOW_LIFT * u;
     }
     *out_kick = HMM_AddV3(ball, HMM_MulV3F(aim, offset));
-    out_kick->Y = FS_YBOT_ANKLE_HEIGHT + lift;
+    out_kick->Y = FS_YBOT_ANKLE_HEIGHT + lift + p->kick_height;
 
     /* hard guarantee: the striking leg never reaches across the body centreline,
        whatever the ball's lateral offset (measured against the BODY's facing,
@@ -1382,6 +1393,37 @@ int player_ctrl_selftest(void) {
         tc.pass = true;              /* bail out of the shot */
         player_update(&tp, &tc, sdt, tb.pos);
         player_check(&ctx, tp.feints_taken == 1, "a fake shot cancels the shot charge");
+    }
+
+    /* 19) a ball arriving at chest height is volleyed: the foot rises to meet it */
+    {
+        fs_ball_t vb;
+        fs_player_t vp;
+        fs_player_cmd_t vc;
+        const float vdt = 1.0f / 120.0f;
+        physics_ball_reset(&vb, HMM_V3(0.45f, 1.00f, 0.0f));
+        player_init(&vp, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f, &vb);
+        memset(&vc, 0, sizeof(vc));
+        vc.shoot = true;
+        for (int i = 0; i < 30; i++) {
+            vb.pos = HMM_V3(0.45f, 1.00f, 0.0f);
+            vb.vel = HMM_V3(0.0f, 0.0f, 0.0f);
+            player_update(&vp, &vc, vdt, vb.pos);
+        }
+        vc.shoot = false;
+        float top = 0.0f;
+        for (int i = 0; i < 40; i++) {
+            vb.pos = HMM_V3(0.45f, 1.00f, 0.0f);
+            vb.vel = HMM_V3(0.0f, 0.0f, 0.0f);
+            player_update(&vp, &vc, vdt, vb.pos);
+            top = fmaxf(top, vp.ybot.ankle[vp.kick_foot].Y);
+        }
+        snprintf(detail, sizeof(detail),
+                 "volley: kick height %.2f m, kicking ankle reaches %.2f m",
+                 (double)vp.kick_height, (double)top);
+        printf("     %s\\n", detail);
+        player_check(&ctx, vp.kick_height > 0.5f, "an airborne ball is struck at its height");
+        player_check(&ctx, top > 0.5f, "the kicking foot rises to a chest-high ball");
     }
     printf("    %d checks, %d failures\n", ctx.checks, ctx.failures);
     return ctx.failures;
