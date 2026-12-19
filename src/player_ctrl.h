@@ -72,6 +72,7 @@
 #define FS_PLAYER_KICK_TIME           0.30f   /* s: whole kick animation        */
 #define FS_PLAYER_KICK_STRIKE_PHASE   0.45f   /* animation phase at first contact */
 #define FS_PLAYER_KICK_RADIUS         1.25f   /* m: the ball must be this close  */
+#define FS_PLAYER_AIM_DEADZONE        0.30f   /* right stick dead-zone for manual aim */
 #define FS_PLAYER_KICK_REACH          0.60f   /* m: ... and this close to the chosen
                                                  foot's own hip, or no kick is
                                                  attempted at all (no crossed leg) */
@@ -133,6 +134,10 @@ typedef struct fs_player_cmd_t {
     bool  cross_loft;           /* B / Circle  -- lofted pass / cross */
     bool  shoot;                /* X / Square  -- manual shot        */
     bool  loft_modifier;        /* L2 / O      -- chip modifier      */
+    /* right stick / Q E T G: full manual aim. Outside the dead-zone it overrides
+       the movement stick (world space, already camera-relative like move_x/y). */
+    float aim_x;                /* -1..1, world +X */
+    float aim_y;                /* -1..1, world +Z */
 } fs_player_cmd_t;
 
 /* Public player state. The ybot is embedded; the ball is shared (not owned). */
@@ -193,6 +198,7 @@ typedef struct fs_player_t {
 
     /* diagnostics, also used by the self test */
     int         kicks_taken;
+    int         feints_taken;   /* fake shots pulled off (charge cancelled) */
     fs_kick_kind_t last_kick_kind;
     bool        last_kick_launched;
     float       last_kick_speed;

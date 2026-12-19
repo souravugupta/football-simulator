@@ -273,6 +273,13 @@ static fs_player_cmd_t app_build_command(void) {
     stick_y = ClampF(stick_y + key_y, -1.0f, 1.0f);
     sprint = sprint || fs_key(SAPP_KEYCODE_SPACE);
     close_control = close_control || fs_key(SAPP_KEYCODE_LEFT_CONTROL);
+    /* right stick / Q E T G: manual aim, rotated by the camera yaw like movement */
+    float aim_x = g_app.input.aim_x;
+    float aim_y = g_app.input.aim_y;
+    aim_x = ClampF(aim_x + ((fs_key(SAPP_KEYCODE_E) ? 1.0f : 0.0f) -
+                            (fs_key(SAPP_KEYCODE_Q) ? 1.0f : 0.0f)), -1.0f, 1.0f);
+    aim_y = ClampF(aim_y + ((fs_key(SAPP_KEYCODE_T) ? 1.0f : 0.0f) -
+                            (fs_key(SAPP_KEYCODE_G) ? 1.0f : 0.0f)), -1.0f, 1.0f);
 
     if (g_app.demo_mode) {
         /* scripted run: a slow circle so the gait can be judged hands-free, plus
@@ -289,6 +296,10 @@ static fs_player_cmd_t app_build_command(void) {
     const HMM_Vec3 forward = HMM_V3(-sinf(yaw), 0.0f, -cosf(yaw));
     const HMM_Vec3 right = HMM_V3(cosf(yaw), 0.0f, -sinf(yaw));
     const HMM_Vec3 world = HMM_AddV3(HMM_MulV3F(forward, stick_y), HMM_MulV3F(right, stick_x));
+    const HMM_Vec3 aim_world = HMM_AddV3(HMM_MulV3F(forward, aim_y),
+                                          HMM_MulV3F(right, aim_x));
+    cmd.aim_x = aim_world.X;
+    cmd.aim_y = aim_world.Z;
 
     cmd.move_x = world.X;
     cmd.move_y = world.Z;

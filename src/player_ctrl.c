@@ -40,7 +40,7 @@ const fs_kick_profile_t FS_KICK_PROFILES[FS_KICK_KIND_COUNT] = {
     [FS_KICK_CROSS]   = { "cross",       12.0f, 24.0f, 0.3142f, 0.5585f, FS_ELEV_POWER,   15.0f, 120.0f },
     [FS_KICK_SHOT]    = { "driven shot", 18.0f, 33.0f, 0.0349f, 0.2094f, FS_ELEV_POWER,   20.0f,   0.0f },
     [FS_KICK_FINESSE] = { "finesse shot",12.0f, 26.0f, 0.1047f, 0.2618f, FS_ELEV_POWER,   10.0f, 110.0f },
-    [FS_KICK_CHIP]    = { "chip",         14.0f, 21.0f, 0.5236f, 0.7330f, FS_ELEV_POWER,  -30.0f,   0.0f },
+    [FS_KICK_CHIP]    = { "chip",         12.0f, 16.0f, 0.5236f, 0.7330f, FS_ELEV_POWER,  -30.0f,   0.0f },
 };
 
 const char* player_kick_name(fs_kick_kind_t kind) {
@@ -245,9 +245,13 @@ static void fs_player_first_touch(fs_player_t* p, const fs_player_cmd_t* cmd) {
   kicking (Milestone 5)
 ---------------------------------------------------------------------------*/
 
-/* Aim direction: strictly the left stick, falling back to the player's facing
-   when the stick is centred (AGENTS.md 5.C.5). */
+/* Aim direction: the right stick when it is outside the dead-zone (full manual
+   aim, AGENTS.md 5.C.5), otherwise the left stick, otherwise the facing. */
 static HMM_Vec3 fs_player_aim_dir(const fs_player_t* p, const fs_player_cmd_t* cmd) {
+    const HMM_Vec3 manual = HMM_V3(cmd->aim_x, 0.0f, cmd->aim_y);
+    if (HMM_LenSqrV3(manual) > (FS_PLAYER_AIM_DEADZONE * FS_PLAYER_AIM_DEADZONE)) {
+        return SafeNormV3(manual);
+    }
     const HMM_Vec3 stick = HMM_V3(cmd->move_x, 0.0f, cmd->move_y);
     if (HMM_LenSqrV3(stick) < 1e-8f) {
         return p->ybot.facing_dir;
@@ -428,6 +432,19 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
        shots. The ball is not touched until the animation reaches the strike
        phase, so the foot lands on it exactly when the impulse is applied. */
     const fs_kick_kind_t held_kind = fs_player_kick_button(cmd);
+    /* fake shot: while a shot is charging, pressing another kick button cancels it
+       outright (no launch). Being able to bail out of a charge is the mechanical half
+       of the PES feint. */
+    if ((player->charge_kind == FS_KICK_SHOT) && (held_kind != FS_KICK_NONE) &&
+        (held_kind != player->charge_kind)) {
+        player->charge_kind = FS_KICK_NONE;
+        player->charge_time = 0.0f;
+        player->power = 0.0f;
+        player->curl_sum = 0.0f;
+        player->curl_time = 0.0f;
+        player->feints_taken++;
+        player->aim_fade = FS_PLAYER_AIM_FADE_TIME;
+    }
     if (player->kick_kind == FS_KICK_NONE) {
         if (held_kind != FS_KICK_NONE) {
             if (player->charge_kind == FS_KICK_NONE) {
@@ -1326,6 +1343,46 @@ int player_ctrl_selftest(void) {
                      "the kicking leg never crosses the body centreline");
     }
 
+
+    /* 18) right stick = full manual aim; another kick button cancels a shot charge */
+    {
+        fs_ball_t tb;
+        fs_player_t tp;
+        fs_player_cmd_t tc;
+        const float sdt = 1.0f / 120.0f;
+        physics_ball_reset(&tb, HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f));
+        player_init(&tp, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f, &tb);
+        memset(&tc, 0, sizeof(tc));
+        tc.move_x = 1.0f;       /* running +X */
+        tc.aim_x = 0.0f;        /* but aiming +Z with the right stick */
+        tc.aim_y = 1.0f;
+        tc.shoot = true;
+        for (int i = 0; i < 30; i++) {
+            player_update(&tp, &tc, sdt, tb.pos);
+        }
+        tc.shoot = false;
+        for (int i = 0; i < 40; i++) {
+            player_update(&tp, &tc, sdt, tb.pos);
+        }
+        snprintf(detail, sizeof(detail),
+                 "right-stick aim: launched (%.1f, %.1f) m/s with the move stick on +X",
+                 (double)tb.vel.X, (double)tb.vel.Z);
+        printf("     %s\\n", detail);
+        player_check(&ctx, tb.vel.Z > 3.0f, "the right stick overrides the launch azimuth");
+
+        physics_ball_reset(&tb, HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f));
+        player_init(&tp, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f, &tb);
+        memset(&tc, 0, sizeof(tc));
+        tc.move_x = 1.0f;
+        tc.shoot = true;
+        for (int i = 0; i < 30; i++) {
+            player_update(&tp, &tc, sdt, tb.pos);
+        }
+        tc.shoot = false;
+        tc.pass = true;              /* bail out of the shot */
+        player_update(&tp, &tc, sdt, tb.pos);
+        player_check(&ctx, tp.feints_taken == 1, "a fake shot cancels the shot charge");
+    }
     printf("    %d checks, %d failures\n", ctx.checks, ctx.failures);
     return ctx.failures;
 }
