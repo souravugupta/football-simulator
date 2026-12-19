@@ -83,6 +83,11 @@ typedef struct fs_app_t {
     float demo_time;
     bool prev_debug_button;     /* edge detection for the polled pad buttons */
     bool prev_recentre_button;
+    /* goals: score, the last plane crossing and the result banner */
+    int   score;
+    float prev_ball_x;
+    float goal_flash;           /* s remaining on the result banner */
+    char  last_result[24];
 } fs_app_t;
 
 static fs_app_t g_app;
@@ -426,11 +431,56 @@ static void app_queue_kick_feedback(const fs_player_t* p) {
    fixed-timestep simulation update (always called with FS_FIXED_DT)
    ------------------------------------------------------------------------------- */
 
+/* Goal detection and scoring. A goal is the plane at x = +-FS_PITCH_LENGTH/2, 7.32 m
+   wide and 2.44 m tall; points reward placement, which is what makes the shot
+   archetypes worth choosing. */
+/* Points for a ball that crossed the goal plane at (z, y): 3 for a top corner, 1 for
+   any other goal, 0 for a miss. Kept separate so the rule itself can be asserted. */
+static int app_goal_points(float z, float y) {
+    if ((fabsf(z) >= (FS_GOAL_WIDTH * 0.5f)) || (y >= FS_GOAL_HEIGHT)) {
+        return 0;
+    }
+    const bool high = (y > (FS_GOAL_HEIGHT * 0.6f));
+    const bool wide = (fabsf(z) > (FS_GOAL_WIDTH * 0.3f));
+    return (high && wide) ? 3 : 1;
+}
+static void app_check_goal(float dt) {
+    g_app.goal_flash = fmaxf(g_app.goal_flash - dt, 0.0f);
+    const float plane = FS_PITCH_LENGTH * 0.5f;
+    const float x = g_app.ball.pos.X;
+    const float prev = g_app.prev_ball_x;
+    const bool crossed = ((prev < plane) && (x >= plane)) ||
+                         ((prev > -plane) && (x <= -plane));
+    if (!crossed) {
+        g_app.prev_ball_x = x;
+        return;
+    }
+    const float z = g_app.ball.pos.Z;
+    const float y = g_app.ball.pos.Y;
+    const bool in_mouth = (fabsf(z) < (FS_GOAL_WIDTH * 0.5f)) && (y < FS_GOAL_HEIGHT);
+    if (in_mouth) {
+        const bool high = (y > (FS_GOAL_HEIGHT * 0.6f));
+        const bool wide = (fabsf(z) > (FS_GOAL_WIDTH * 0.3f));
+        const int points = app_goal_points(z, y);
+        g_app.score += points;
+        snprintf(g_app.last_result, sizeof(g_app.last_result), "%s +%d",
+                 (high && wide) ? "TOP CORNER" : "GOAL", points);
+        g_app.goal_flash = 2.5f;
+    } else {
+        snprintf(g_app.last_result, sizeof(g_app.last_result), "MISS");
+        g_app.goal_flash = 1.5f;
+    }
+    printf("[goal] %s | score %d\\n", g_app.last_result, g_app.score);
+    fflush(stdout);
+    physics_ball_reset(&g_app.ball, HMM_V3(0.0f, FS_BALL_RADIUS, 0.0f));   /* kick-off */
+    g_app.prev_ball_x = g_app.ball.pos.X;
+}
 static void app_update(float dt) {
     fs_camera_t* cam = &g_app.cam;
 
     /* --- Milestone 2: ball physics on the fixed 120 Hz substep --- */
     physics_ball_step(&g_app.ball, &g_app.ball_params, dt);
+    app_check_goal(dt);
 
     /* --- Milestone 3+4: procedural player + ball control --- */
     const fs_player_cmd_t cmd = app_build_command();
@@ -589,6 +639,10 @@ static void app_init(void) {
     g_app.demo_time = 0.0f;
     g_app.prev_debug_button = false;
     g_app.prev_recentre_button = false;
+    g_app.score = 0;
+    g_app.prev_ball_x = g_app.ball.pos.X;
+    g_app.goal_flash = 0.0f;
+    g_app.last_result[0] = '\0';
     /* the scripted demo is a testing aid: show the debug visualisation with it
        so the gait, the IK targets and the ball trajectory are all visible */
     if (g_app.demo_mode) {
@@ -687,6 +741,14 @@ static void app_frame(void) {
     const float hud_line = 28.0f;
     const float hud_y = (float)sapp_height() - (hud_line * 3.4f);
     const HMM_Vec4 hud_ink = HMM_V4(0.95f, 0.97f, 1.0f, 1.0f);
+    /* score + result banner, top-left */
+    char score_text[32];
+    snprintf(score_text, sizeof(score_text), "SCORE %02d", g_app.score);
+    renderer_hud_text(18.0f, 18.0f, 3.0f, score_text, hud_ink);
+    if (g_app.goal_flash > 0.0f) {
+        const HMM_Vec4 gold = HMM_V4(1.0f, 0.85f, 0.30f, 1.0f);
+        renderer_hud_text(18.0f, 48.0f, 3.0f, g_app.last_result, gold);
+    }
     renderer_hud_text(18.0f, hud_y, hud_scale,
                       "MOVE WASD/ARROWS  SPRINT SPACE  CLOSE CTRL", hud_ink);
     renderer_hud_text(18.0f, hud_y + hud_line, hud_scale,
@@ -800,6 +862,17 @@ sapp_desc sokol_main(int argc, char* argv[]) {
         if (strcmp(argv[i], "--selftest") == 0) {
             const int physics_failures = physics_ball_selftest();
             const int ik_failures = ik_ybot_selftest();
+            /* the goal-zone rule: top corner 3, any other goal 1, miss 0 */
+            const bool zones_ok = (app_goal_points(0.0f, 1.0f) == 1) &&
+                                  (app_goal_points(3.0f, 2.0f) == 3) &&
+                                  (app_goal_points(-3.0f, 2.2f) == 3) &&
+                                  (app_goal_points(4.0f, 1.0f) == 0) &&
+                                  (app_goal_points(0.0f, 2.6f) == 0);
+            printf("  [%s] goal zone scoring (top corner 3, goal 1, miss 0)\\n",
+                   zones_ok ? " ok   " : " FAIL ");
+            if (!zones_ok) {
+                exit(1);
+            }
             const int player_failures = player_ctrl_selftest();
             fflush(stdout);
             exit((physics_failures + ik_failures + player_failures) == 0 ? 0 : 1);
