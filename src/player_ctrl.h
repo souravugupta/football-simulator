@@ -29,6 +29,8 @@
 
 /* ---- control radius tuning (AGENTS.md 5.C.2, 5.C.4) ---- */
 #define FS_PLAYER_CONTROL_RADIUS      0.85f   /* m: ball is "at the feet" */
+#define FS_PLAYER_DRIBBLE_LAG_GRACE    1.5f    /* s: how long the ball still counts as
+                                                   ours for the pace easing         */
 #define FS_PLAYER_DRIBBLE_GAP         0.34f   /* m: dribble setpoint ahead of the player */
 #define FS_PLAYER_CLOSE_GAP           0.30f   /* m: shorter R2 close-control setpoint */
 #define FS_PLAYER_DRIBBLE_CYCLE       0.36f   /* s: nominal stride period the tap corrects over */
@@ -204,6 +206,7 @@ typedef struct fs_player_t {
     bool        kick_header;      /* the strike is a header, not a kick          */
     float       kick_jump;        /* m, pelvis rise the header needs             */
     float       kick_jump_cur;    /* m, smoothed pelvis rise                     */
+    float       dribble_lag_timer; /* s: ball recently in control (pace easing) */
     float       kick_lean;        /* torso counter-lean for this kick            */
     float       kick_crouch;      /* smoothed pelvis drop (loaded during wind-up) */
     int         aerial_controls;  /* balls cushioned out of the air */

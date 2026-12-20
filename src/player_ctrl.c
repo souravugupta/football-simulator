@@ -612,6 +612,11 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
        falling behind -- in steady running the footfall always comes first, so
        this only affects the first stride or two. */
     const bool ball_in_control = ball_dist < FS_PLAYER_CONTROL_RADIUS;
+    if (ball_in_control) {
+        player->dribble_lag_timer = FS_PLAYER_DRIBBLE_LAG_GRACE;
+    } else {
+        player->dribble_lag_timer = fmaxf(player->dribble_lag_timer - dt, 0.0f);
+    }
     const int footfall_total =
         player->ybot.feet[0].steps_taken + player->ybot.feet[1].steps_taken;
     const bool footfall_happened = footfall_total > player->last_footfall_total;
@@ -645,6 +650,22 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
     fs_ybot_cmd_t ybot_cmd;
     ybot_cmd.move_x = cmd->move_x;
     ybot_cmd.move_y = cmd->move_y;
+
+    /* You cannot outrun your own ball. On a sharp turn the stride tap cannot fire once
+       the ball is past the control radius, so the gap only grows and the ball is lost
+       for good. Ease the commanded pace off while the ball is lagging and was recently
+       in control, so the ball is allowed to come back into reach. */
+    /* only a ball that ran AHEAD of the player: a ball left deliberately behind him is
+       his to leave, so the ease never fights a decision to run away from it */
+    const HMM_Vec3 to_ball_now = fs_player_to_ball_flat(player);
+    const bool turning = fabsf(player->ybot.lean_roll) > 0.10f;
+    if ((player->dribble_lag_timer > 0.0f) && (ball_dist > FS_PLAYER_DRIBBLE_GAP) &&
+        (turning || (HMM_DotV3(to_ball_now, player->ybot.facing_dir) > 0.0f))) {
+        const float ease = ClampF(1.0f - ((ball_dist - FS_PLAYER_DRIBBLE_GAP) / 1.2f),
+                                  0.25f, 1.0f);
+        ybot_cmd.move_x *= ease;
+        ybot_cmd.move_y *= ease;
+    }
     ybot_cmd.sprint = cmd->sprint;
     ybot_cmd.close_control = cmd->close_control;
     ybot_cmd.touch_active = (player->touch_timer > 0.0f);
