@@ -47,6 +47,10 @@
    is pivoted at the toe instead so its sole stays on the turf through the whole of
    stance. Nothing here lowers the IK target, the foothold state or the ball contact
    blend. */
+/* foot geometry (shared with the ball-contact code, which needs the toe length) */
+#define FS_YBOT_TOE_FORWARD         0.18f   /* ankle -> toe */
+#define FS_YBOT_HEEL_BACK           0.06f   /* ankle -> heel */
+#define FS_YBOT_FOOT_DROP           0.035f  /* foot capsule dips below the ankle */
 #define FS_YBOT_FOOT_POSE_BAND      0.240f  /* m of authored target lift at which a
                                                posed (kick or touch) foot is drawn free */
 
@@ -133,6 +137,7 @@ typedef struct fs_ybot_cmd_t {
     bool touch_active;
     int touch_foot;             /* 0 = left, 1 = right */
     HMM_Vec3 touch_point;       /* ankle target where the foot meets the ball */
+    HMM_Vec3 touch_dir;         /* player -> ball at the contact (the foot turns) */
     float touch_weight;         /* 0..1 blend amount */
 
     /* Optional kick pose override (Milestone 5). While `kick_active`, the
@@ -186,6 +191,8 @@ typedef struct fs_ybot_t {
     bool touch_active;
     int touch_foot;
     HMM_Vec3 touch_point;
+    HMM_Vec3 touch_dir;
+    HMM_Vec3 foot_dir[2];       /* solved foot direction (turns toward the ball) */
     float touch_weight;
 
     /* kick pose override (Milestone 5), copied from the command each step */

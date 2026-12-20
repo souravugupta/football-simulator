@@ -17,9 +17,6 @@
 #define FS_YBOT_SHOULDER_UP    0.47f    /* shoulder line above the pelvis */
 #define FS_YBOT_NECK_UP        0.52f
 #define FS_YBOT_HEAD_UP        0.72f    /* head centre above the pelvis */
-#define FS_YBOT_TOE_FORWARD    0.18f    /* ankle -> toe */
-#define FS_YBOT_HEEL_BACK      0.06f    /* ankle -> heel */
-#define FS_YBOT_FOOT_DROP      0.035f   /* foot capsule dips below the ankle */
 #define FS_YBOT_GRAVITY        9.81f
 
 /* -------------------------------------------------------------------------------
@@ -533,8 +530,19 @@ static void ybot_solve_pose(fs_ybot_t* bot, HMM_Vec3 look_target, float dt) {
             knee = HMM_MulV3F(HMM_AddV3(bot->hip[i], ankle), 0.5f);
         }
         bot->knee[i] = knee;
+        /* the foot turns toward the ball while a contact blend is driving it */
+        HMM_Vec3 foot_fwd = forward;
+        if (bot->touch_active && (i == bot->touch_foot) && (bot->touch_weight > 0.0f) &&
+            (HMM_LenSqrV3(bot->touch_dir) > 0.25f)) {
+            const HMM_Vec3 turned = HMM_AddV3(HMM_MulV3F(forward, 1.0f - bot->touch_weight),
+                                               HMM_MulV3F(bot->touch_dir, bot->touch_weight));
+            if (HMM_LenSqrV3(turned) > 0.25f) {
+                foot_fwd = SafeNormV3(turned);
+            }
+        }
+        bot->foot_dir[i] = foot_fwd;
         bot->toe[i] = HMM_AddV3(ankle,
-                                HMM_SubV3(HMM_MulV3F(forward, FS_YBOT_TOE_FORWARD),
+                                HMM_SubV3(HMM_MulV3F(foot_fwd, FS_YBOT_TOE_FORWARD),
                                           HMM_V3(0.0f, FS_YBOT_FOOT_DROP, 0.0f)));
     }
 
@@ -618,7 +626,7 @@ static void ybot_solve_pose(fs_ybot_t* bot, HMM_Vec3 look_target, float dt) {
 static void fs_ybot_foot_render_points(const fs_ybot_t* bot, int i,
                                        HMM_Vec3* out_heel, HMM_Vec3* out_toe) {
     const HMM_Vec3 heel = HMM_AddV3(bot->ankle[i],
-                                    HMM_MulV3F(bot->facing_dir, -FS_YBOT_HEEL_BACK));
+                                    HMM_MulV3F(bot->foot_dir[i], -FS_YBOT_HEEL_BACK));
     const HMM_Vec3 toe = bot->toe[i];
     /* how airborne the foot is drawn: 0 = sole on the turf, 1 = free */
     const float authored = fmaxf(bot->foot_target[i].Y - FS_YBOT_ANKLE_HEIGHT, 0.0f);
@@ -727,6 +735,7 @@ void ybot_update(fs_ybot_t* bot, const fs_ybot_cmd_t* cmd, float dt, HMM_Vec3 lo
     bot->touch_active = cmd->touch_active;
     bot->touch_foot = cmd->touch_foot;
     bot->touch_point = cmd->touch_point;
+    bot->touch_dir = cmd->touch_dir;
     bot->touch_weight = cmd->touch_weight;
     /* kick pose override (Milestone 5); read by the gait and the torso solve */
     bot->kick_active = cmd->kick_active;

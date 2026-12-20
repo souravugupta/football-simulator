@@ -145,11 +145,16 @@ static void fs_player_begin_contact(fs_player_t* p) {
     HMM_Vec3 point = HMM_AddV3(player_flat,
                                HMM_AddV3(HMM_MulV3F(fwd, fwd_clamped),
                                          HMM_MulV3F(left, lat_clamped)));
-    /* step the ankle one toe-length back towards the body so the toe lands on it */
+    /* The foot turns to face the ball, so the ankle sits a toe-length plus both radii
+       back and the toe TIP kisses the ball surface. The old half-foot offset (0.12 m)
+       put the toe 0.14 m inside the ball, and a foot that could not turn left a gap
+       whenever the ball was beside it. */
     const HMM_Vec3 to_body = SafeNormV3(HMM_SubV3(player_flat, point));
+    const float back = 0.28f;   /* ankle behind the ball: toe tip meets it */
     if (HMM_LenSqrV3(to_body) > 1e-8f) {
-        point = HMM_AddV3(point, HMM_MulV3F(to_body, FS_YBOT_FOOT_LENGTH * 0.5f));
+        point = HMM_AddV3(point, HMM_MulV3F(to_body, back));
     }
+    p->touch_dir = HMM_MulV3F(to_body, -1.0f);   /* player -> ball */
     p->touch_point = HMM_SubV3(HMM_V3(point.X, FS_YBOT_ANKLE_HEIGHT, point.Z), player_flat);
     p->touch_timer = FS_PLAYER_TOUCH_TIME;
 }
@@ -687,6 +692,7 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
     ybot_cmd.touch_active = (player->touch_timer > 0.0f);
     ybot_cmd.touch_foot = player->touch_foot;
     ybot_cmd.touch_point = HMM_AddV3(player->ybot.position, player->touch_point);
+    ybot_cmd.touch_dir = player->touch_dir;
     /* kick pose override: the striking foot sweeps through the ball while the
        other foot plants beside it */
     ybot_cmd.kick_active = false;
