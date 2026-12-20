@@ -31,8 +31,8 @@
 #define FS_PLAYER_CONTROL_RADIUS      0.85f   /* m: ball is "at the feet" */
 #define FS_PLAYER_DRIBBLE_LAG_GRACE    1.5f    /* s: how long the ball still counts as
                                                    ours for the pace easing         */
-#define FS_PLAYER_DRIBBLE_GAP         0.34f   /* m: dribble setpoint ahead of the player */
-#define FS_PLAYER_CLOSE_GAP           0.30f   /* m: shorter R2 close-control setpoint */
+#define FS_PLAYER_DRIBBLE_GAP         0.18f   /* m: dribble setpoint ahead of the player */
+#define FS_PLAYER_CLOSE_GAP           0.14f   /* m: shorter R2 close-control setpoint */
 #define FS_PLAYER_DRIBBLE_CYCLE       0.36f   /* s: nominal stride period the tap corrects over */
 #define FS_PLAYER_DRIBBLE_COOLDOWN    0.25f   /* s: min time between taps   */
 #define FS_PLAYER_KNOCK_ON_DIST       3.25f   /* m: knock-on kick distance   */

@@ -741,11 +741,21 @@ static void app_frame(void) {
                                (g_app.player.aim_fade > 0.0f) ||
                                (g_app.player.kick_kind != FS_KICK_NONE);
 
-    /* controls legend, bottom-left, always on */
+    /* controls legend, bottom-left, always on (PlayStation layout, with combinations) */
     const float hud_scale = 3.0f;
     const float hud_line = 28.0f;
-    const float hud_y = (float)sapp_height() - (hud_line * 3.4f);
+    const float hud_y = (float)sapp_height() - (hud_line * 5.4f);
     const HMM_Vec4 hud_ink = HMM_V4(0.95f, 0.97f, 1.0f, 1.0f);
+    const char* const hud_help[5] = {
+        "L STICK MOVE   R STICK AIM   R1 SPRINT   R2 CLOSE CONTROL   L2 CHIP",
+        "CROSS PASS   TRIANGLE THROUGH   CIRCLE CROSS   SQUARE SHOOT",
+        "SQUARE+R2 FINESSE   SQUARE+L2 CHIP   SQUARE+CROSS FAKE SHOT",
+        "R1+R2 SUPER CANCEL   DOUBLE TAP R1 KNOCK ON   R2 TRAP",
+        "L1 RECENTRE CAMERA   OPTIONS DEBUG   KEYBOARD J K L I",
+    };
+    for (int i = 0; i < 5; i++) {
+        renderer_hud_text(18.0f, hud_y + (hud_line * (float)i), hud_scale, hud_help[i], hud_ink);
+
     /* score + result banner, top-left */
     char score_text[32];
     snprintf(score_text, sizeof(score_text), "SCORE %02d", g_app.score);
@@ -754,12 +764,7 @@ static void app_frame(void) {
         const HMM_Vec4 gold = HMM_V4(1.0f, 0.85f, 0.30f, 1.0f);
         renderer_hud_text(18.0f, 48.0f, 3.0f, g_app.last_result, gold);
     }
-    renderer_hud_text(18.0f, hud_y, hud_scale,
-                      "MOVE WASD/ARROWS  SPRINT SPACE  CLOSE CTRL", hud_ink);
-    renderer_hud_text(18.0f, hud_y + hud_line, hud_scale,
-                      "PASS J  THROUGH K  CROSS L  SHOOT I  FINESSE I+R2  CHIP I+O", hud_ink);
-    renderer_hud_text(18.0f, hud_y + (hud_line * 2.0f), hud_scale,
-                      "AIM Q/E/T/G OR RIGHT STICK  KNOCK ON DOUBLE SPACE", hud_ink);
+    }
     renderer_draw(&(fs_frame_desc_t){
         .view_proj = view_proj,
         .cam_pos = cam->eye,
