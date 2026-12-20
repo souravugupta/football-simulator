@@ -131,6 +131,9 @@ extern const fs_kick_profile_t FS_KICK_PROFILES[FS_KICK_KIND_COUNT];
 /* Human-readable archetype name (for logs / debug prints). */
 const char* player_kick_name(fs_kick_kind_t kind);
 
+/* Public wrapper for the --shots table: launch elevation at a given charge. */
+float player_kick_elevation(fs_kick_kind_t kind, float power);
+
 /* Movement intent built by the app from gamepad/keyboard, passed to the player. */
 typedef struct fs_player_cmd_t {
     float move_x;               /* -1..1, world +X (already camera-relative -> world) */
@@ -214,6 +217,7 @@ typedef struct fs_player_t {
     /* diagnostics, also used by the self test */
     int         kicks_taken;
     int         feints_taken;   /* fake shots pulled off (charge cancelled) */
+    int         super_cancels;  /* R1+R2 charge aborts */
     fs_kick_kind_t last_kick_kind;
     bool        last_kick_launched;
     float       last_kick_speed;

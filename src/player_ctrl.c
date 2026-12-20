@@ -293,6 +293,11 @@ static float fs_player_kick_elevation(fs_kick_kind_t kind, float power, float de
            (0.75f + (0.25f * ClampF(power, 0.0f, 1.0f)));
 }
 
+/* Public wrapper for the --shots table: elevation at a given charge, no stick term. */
+float player_kick_elevation(fs_kick_kind_t kind, float power) {
+    return fs_player_kick_elevation(kind, power, 0.0f);
+}
+
 /* Starts a kick animation. Returns without swinging at all if the ball is out of
    kicking reach, so the player never mimes a kick at a ball he cannot touch. The
    ball's position is frozen here as the contact anchor: tracking the live ball
@@ -490,6 +495,17 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
         player->curl_time = 0.0f;
         player->feints_taken++;
         player->aim_fade = FS_PLAYER_AIM_FADE_TIME;
+    }
+
+    /* super cancel: R1 + R2 aborts whatever is charging, the PES way out of a
+       committed action */
+    if ((player->charge_kind != FS_KICK_NONE) && cmd->sprint && cmd->close_control) {
+        player->charge_kind = FS_KICK_NONE;
+        player->charge_time = 0.0f;
+        player->power = 0.0f;
+        player->curl_sum = 0.0f;
+        player->curl_time = 0.0f;
+        player->super_cancels++;
     }
     if (player->kick_kind == FS_KICK_NONE) {
         if (held_kind != FS_KICK_NONE) {
@@ -1542,6 +1558,26 @@ int player_ctrl_selftest(void) {
         printf("     %s\\n", detail);
         player_check(&ctx, ap.aerial_controls == 1, "a chest-high ball is controlled");
         player_check(&ctx, after < 2.5f, "aerial control kills the horizontal pace");
+    }
+
+    /* 21) super cancel: R1 + R2 aborts a shot charge without launching */
+    {
+        fs_ball_t cb;
+        fs_player_t cp;
+        fs_player_cmd_t cc;
+        const float cdt = 1.0f / 120.0f;
+        physics_ball_reset(&cb, HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f));
+        player_init(&cp, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f, &cb);
+        memset(&cc, 0, sizeof(cc));
+        cc.shoot = true;
+        for (int i = 0; i < 30; i++) {
+            player_update(&cp, &cc, cdt, cb.pos);
+        }
+        cc.shoot = false;
+        cc.sprint = true;
+        cc.close_control = true;   /* R1 + R2 */
+        player_update(&cp, &cc, cdt, cb.pos);
+        player_check(&ctx, cp.super_cancels == 1, "R1+R2 super-cancels a shot charge");
     }
     printf("    %d checks, %d failures\n", ctx.checks, ctx.failures);
     return ctx.failures;

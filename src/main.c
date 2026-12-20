@@ -472,7 +472,7 @@ static void app_check_goal(float dt) {
         snprintf(g_app.last_result, sizeof(g_app.last_result), "MISS");
         g_app.goal_flash = 1.5f;
     }
-    printf("[goal] %s | score %d\\n", g_app.last_result, g_app.score);
+    printf("[goal] %s | score %d\n", g_app.last_result, g_app.score);
     fflush(stdout);
     physics_ball_reset(&g_app.ball, HMM_V3(0.0f, FS_BALL_RADIUS, 0.0f));   /* kick-off */
     g_app.prev_ball_x = g_app.ball.pos.X;
@@ -566,7 +566,7 @@ static void app_update(float dt) {
                ball->vel.X, ball->vel.Y, ball->vel.Z, HMM_LenV3(ball->vel),
                ball->omega.X, ball->omega.Y, ball->omega.Z, HMM_LenV3(ball->omega),
                ball->bounce_count, ball->at_rest ? " (at rest)" : "");
-        printf("[ball] distance %.2f m height %.2f speed %.2f m/s\\n",
+        printf("[ball] distance %.2f m height %.2f speed %.2f m/s\n",
                HMM_LenV3(HMM_SubV3(g_app.ball.pos, g_app.player.ybot.position)),
                g_app.ball.pos.Y, HMM_LenV3(g_app.ball.vel));
         printf("[bot] pos(%.1f %.1f) speed %.2f m/s facing %.0f deg gait %.2f steps L%d/R%d lean %.1f deg%s\n",
@@ -860,6 +860,43 @@ static void app_event(const sapp_event* ev) {
     }
 }
 
+/* --shots: the launch table for every archetype, simulated with the real ball physics,
+   so the feel of each one is reviewable without running the game. */
+static void app_print_shots(void) {
+    const fs_ball_params_t params = physics_ball_default_params();
+    const fs_kick_kind_t kinds[] = { FS_KICK_PASS, FS_KICK_THROUGH, FS_KICK_CROSS,
+                                     FS_KICK_SHOT, FS_KICK_FINESSE, FS_KICK_CHIP };
+    printf("%-13s %5s %10s %9s %8s %9s %8s\n", "archetype", "power", "speed", "elev",
+           "apex", "at 18 m", "bounce");
+    for (int k = 0; k < 6; k++) {
+        const fs_kick_kind_t kind = kinds[k];
+        const fs_kick_profile_t* prof = &FS_KICK_PROFILES[kind];
+        for (int step = 0; step < 3; step++) {
+            const float power = (float)step * 0.5f;
+            const float speed = LerpF(prof->speed_min, prof->speed_max, power);
+            const float elev = player_kick_elevation(kind, power);
+            fs_ball_t b;
+            physics_ball_reset(&b, HMM_V3(0.0f, FS_BALL_RADIUS, 0.0f));
+            physics_ball_launch(&b, b.pos, HMM_AddV3(b.pos, HMM_V3(1.0f, 0.0f, 0.0f)),
+                                speed, elev, prof->spin_top, 0.0f);
+            float apex = 0.0f, at18 = -1.0f, bounce = 0.0f;
+            for (int i = 0; i < 900; i++) {
+                physics_ball_step(&b, &params, FS_FIXED_DT);
+                apex = fmaxf(apex, b.pos.Y);
+                if ((at18 < 0.0f) && (b.pos.X >= 18.0f)) {
+                    at18 = b.pos.Y;
+                }
+                if ((b.pos.Y <= FS_BALL_RADIUS + 1e-3f) && (i > 6)) {
+                    bounce = b.pos.X;
+                    break;
+                }
+            }
+            printf("%-13s %5.2f %7.1f m/s %6.1f deg %6.2f m %7.2f m %6.1f m\n",
+                   prof->name, (double)power, (double)speed, (double)RadToDeg(elev),
+                   (double)apex, (double)at18, (double)bounce);
+        }
+    }
+}
 sapp_desc sokol_main(int argc, char* argv[]) {
     /* Headless verification mode: runs the physics, IK and gait checks and exits
        before a window is ever created, so it is safe to use in scripts/CI. */
@@ -873,7 +910,7 @@ sapp_desc sokol_main(int argc, char* argv[]) {
                                   (app_goal_points(-3.0f, 2.2f) == 3) &&
                                   (app_goal_points(4.0f, 1.0f) == 0) &&
                                   (app_goal_points(0.0f, 2.6f) == 0);
-            printf("  [%s] goal zone scoring (top corner 3, goal 1, miss 0)\\n",
+            printf("  [%s] goal zone scoring (top corner 3, goal 1, miss 0)\n",
                    zones_ok ? " ok   " : " FAIL ");
             if (!zones_ok) {
                 exit(1);
@@ -885,10 +922,16 @@ sapp_desc sokol_main(int argc, char* argv[]) {
         if (strcmp(argv[i], "--demo") == 0) {
             g_requested_demo = true;
         }
+        if (strcmp(argv[i], "--shots") == 0) {
+            app_print_shots();
+            fflush(stdout);
+            exit(0);
+        }
         if ((strcmp(argv[i], "--help") == 0) || (strcmp(argv[i], "-h") == 0)) {
-            printf("usage: football_simulator [--selftest] [--demo]\n"
+            printf("usage: football_simulator [--selftest] [--demo] [--shots]\n"
                    "  --selftest   run the headless physics/IK/gait checks and exit\n"
-                   "  --demo       drive the player with a scripted run (no pad needed)\n");
+                   "  --demo       drive the player with a scripted run (no pad needed)\n"
+                   "  --shots      print the kick archetype flight table and exit\n");
             exit(0);
         }
     }
