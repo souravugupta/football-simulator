@@ -112,13 +112,55 @@ static HMM_Vec3 fs_player_relative_target(const fs_player_t* p, HMM_Vec3 dir, fl
    Before this, the blend picked the nearest foot in the plane (ambiguous exactly
    when the feet pass each other) and inherited the ball's full lateral offset, so
    a ball to one side dragged the far leg across the body. */
-static void fs_player_begin_contact(fs_player_t* p) {
+/* Recomputes the contact point from the ball as it is NOW. Called once when the touch
+   starts and then every frame while it runs: the ball keeps rolling while the foot
+   travels, so a target frozen at the tap left the toe short of the ball (or buried in
+   it) by the time it arrived. */
+static void fs_player_aim_contact(fs_player_t* p) {
     const HMM_Vec3 ball_flat = HMM_V3(p->ball->pos.X, 0.0f, p->ball->pos.Z);
     const HMM_Vec3 player_flat = HMM_V3(p->ybot.position.X, 0.0f, p->ybot.position.Z);
     const HMM_Vec3 fwd = p->ybot.facing_dir;
     const HMM_Vec3 left = HMM_V3(-fwd.Z, 0.0f, fwd.X);
     const HMM_Vec3 rel = HMM_SubV3(ball_flat, player_flat);
     const float forward_c = HMM_DotV3(rel, fwd);
+    const float lateral_c = HMM_DotV3(rel, left);
+    const float side = (p->touch_foot == 0) ? 1.0f : -1.0f;
+
+    /* clamp the contact point into this foot own envelope */
+    const float lat_clamped = (side > 0.0f)
+                            ? ClampF(lateral_c, 0.02f, FS_PLAYER_TOUCH_LATERAL_MAX)
+                            : ClampF(lateral_c, -FS_PLAYER_TOUCH_LATERAL_MAX, -0.02f);
+    const float fwd_clamped = ClampF(forward_c, FS_PLAYER_TOUCH_FWD_MIN,
+                                     FS_PLAYER_TOUCH_FWD_MAX);
+    HMM_Vec3 point = HMM_AddV3(player_flat,
+                               HMM_AddV3(HMM_MulV3F(fwd, fwd_clamped),
+                                         HMM_MulV3F(left, lat_clamped)));
+    /* The foot turns to face the ball, so the ankle sits a toe-length plus both radii
+       back and the toe TIP kisses the ball surface. */
+    const HMM_Vec3 to_body = SafeNormV3(HMM_SubV3(player_flat, point));
+    const float back = 0.28f;   /* ankle behind the ball: toe tip meets it */
+    if (HMM_LenSqrV3(to_body) > 1e-8f) {
+        point = HMM_AddV3(point, HMM_MulV3F(to_body, back));
+    }
+    /* keep clear of the other foot: with the target tracking a live ball it would
+       otherwise chase the ball into the space the other foot is passing through */
+    const HMM_Vec3 other_ankle = HMM_V3(p->ybot.ankle[1 - p->touch_foot].X, 0.0f,
+                                       p->ybot.ankle[1 - p->touch_foot].Z);
+    const HMM_Vec3 away = HMM_SubV3(point, other_ankle);
+    const float away_len = HMM_LenV3(away);
+    if ((away_len > 1e-4f) && (away_len < 0.18f)) {
+        point = HMM_AddV3(other_ankle, HMM_MulV3F(HMM_DivV3F(away, away_len), 0.18f));
+    }
+    p->touch_dir = HMM_MulV3F(to_body, -1.0f);   /* player -> ball */
+    p->touch_point = HMM_SubV3(HMM_V3(point.X, FS_YBOT_ANKLE_HEIGHT, point.Z), player_flat);
+}
+
+static void fs_player_begin_contact(fs_player_t* p) {
+    const HMM_Vec3 ball_flat = HMM_V3(p->ball->pos.X, 0.0f, p->ball->pos.Z);
+    const HMM_Vec3 player_flat = HMM_V3(p->ybot.position.X, 0.0f, p->ybot.position.Z);
+    const HMM_Vec3 fwd = p->ybot.facing_dir;
+    const HMM_Vec3 left = HMM_V3(-fwd.Z, 0.0f, fwd.X);
+    const HMM_Vec3 rel = HMM_SubV3(ball_flat, player_flat);
     const float lateral_c = HMM_DotV3(rel, left);   /* positive = the player's left */
 
     /* 1) which foot: the one on the ball's side (nearest wins only dead ahead) */
@@ -134,28 +176,7 @@ static void fs_player_begin_contact(fs_player_t* p) {
         p->touch_foot = (HMM_LenV3(HMM_SubV3(ball_flat, foot0)) <=
                          HMM_LenV3(HMM_SubV3(ball_flat, foot1))) ? 0 : 1;
     }
-    const float side = (p->touch_foot == 0) ? 1.0f : -1.0f;
-
-    /* 2) clamp the contact point into this foot's own envelope */
-    const float lat_clamped = (side > 0.0f)
-                            ? ClampF(lateral_c, 0.02f, FS_PLAYER_TOUCH_LATERAL_MAX)
-                            : ClampF(lateral_c, -FS_PLAYER_TOUCH_LATERAL_MAX, -0.02f);
-    const float fwd_clamped = ClampF(forward_c, FS_PLAYER_TOUCH_FWD_MIN,
-                                     FS_PLAYER_TOUCH_FWD_MAX);
-    HMM_Vec3 point = HMM_AddV3(player_flat,
-                               HMM_AddV3(HMM_MulV3F(fwd, fwd_clamped),
-                                         HMM_MulV3F(left, lat_clamped)));
-    /* The foot turns to face the ball, so the ankle sits a toe-length plus both radii
-       back and the toe TIP kisses the ball surface. The old half-foot offset (0.12 m)
-       put the toe 0.14 m inside the ball, and a foot that could not turn left a gap
-       whenever the ball was beside it. */
-    const HMM_Vec3 to_body = SafeNormV3(HMM_SubV3(player_flat, point));
-    const float back = 0.28f;   /* ankle behind the ball: toe tip meets it */
-    if (HMM_LenSqrV3(to_body) > 1e-8f) {
-        point = HMM_AddV3(point, HMM_MulV3F(to_body, back));
-    }
-    p->touch_dir = HMM_MulV3F(to_body, -1.0f);   /* player -> ball */
-    p->touch_point = HMM_SubV3(HMM_V3(point.X, FS_YBOT_ANKLE_HEIGHT, point.Z), player_flat);
+    fs_player_aim_contact(p);   /* first evaluation of the contact point */
     p->touch_timer = FS_PLAYER_TOUCH_TIME;
 }
 
@@ -689,6 +710,11 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
     }
     ybot_cmd.sprint = cmd->sprint;
     ybot_cmd.close_control = cmd->close_control;
+
+    /* the contact target tracks the live ball while a touch is running */
+    if (player->touch_timer > 0.0f) {
+        fs_player_aim_contact(player);
+    }
     ybot_cmd.touch_active = (player->touch_timer > 0.0f);
     ybot_cmd.touch_foot = player->touch_foot;
     ybot_cmd.touch_point = HMM_AddV3(player->ybot.position, player->touch_point);
