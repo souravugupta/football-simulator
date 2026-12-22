@@ -34,7 +34,8 @@
 #define FS_PLAYER_DRIBBLE_GAP         0.28f   /* m: dribble setpoint ahead of the player */
 #define FS_PLAYER_CLOSE_GAP           0.22f   /* m: shorter R2 close-control setpoint */
 #define FS_PLAYER_DRIBBLE_CYCLE       0.36f   /* s: nominal stride period the tap corrects over */
-#define FS_PLAYER_DRIBBLE_COOLDOWN    0.25f   /* s: min time between taps   */
+#define FS_PLAYER_DRIBBLE_COOLDOWN    0.30f   /* s: min time between taps (>= the swing,
+                                                 so a touch is never cut off mid-swing) */
 #define FS_PLAYER_KNOCK_ON_DIST       3.25f   /* m: knock-on kick distance   */
 #define FS_PLAYER_KNOCK_ON_MIN_DIST   2.50f   /* m: minimum knock-on distance */
 #define FS_PLAYER_KNOCK_ON_MAX_DIST   4.00f   /* m: maximum knock-on distance */
@@ -52,10 +53,12 @@
 #define FS_PLAYER_TRAP_CLOSING_MIN    2.50f   /* m/s closing speed */
 #define FS_PLAYER_TRAP_ENERGY_KEEP    0.15f   /* R2 trap keeps 15% (~85% kill) */
 #define FS_PLAYER_TOUCH_CUSHION       0.70f   /* standard touch keeps 70%   */
-/* Duration of the procedural foot-to-ball contact blend (s). Short on purpose: a
-   long window spanned the gait's "passing" phase, when the two feet are closest
-   together, so the touch pulled one foot straight into the other. */
-#define FS_PLAYER_TOUCH_TIME          0.12f
+/* Duration of the procedural foot-to-ball touch (s). This is a real leg swing, not a
+   pose blend: the old 0.12 s window drove the ankle from wherever the gait had it
+   onto the ball and straight back out, so the toe was on the ball for as little as
+   five frames and the ball read as pushed by nothing. Shaped like the kick below:
+   wind-up -> drive -> strike -> follow-through. */
+#define FS_PLAYER_TOUCH_TIME          0.30f
 /* The contact blend only ever moves a foot inside its OWN envelope, so a touch
    can never ask a leg to reach across the other one:
      - the foot is chosen by the ball's side (dead-band for a ball dead ahead)
@@ -63,7 +66,7 @@
      - the target is stored body-relative, so a deferred impulse still lands on
        the ball the player is actually standing next to                           */
 #define FS_PLAYER_TOUCH_DEADBAND      0.08f   /* m, centreline dead-band        */
-#define FS_PLAYER_TOUCH_LATERAL_MAX   0.34f   /* m, max lateral contact offset  */
+#define FS_PLAYER_TOUCH_LATERAL_MAX   0.42f   /* m, max lateral contact offset  */
 #define FS_PLAYER_TOUCH_FWD_MIN      (-0.55f) /* m, contact band along facing (a ball
                                                  that slipped behind is recoverable) */
 #define FS_PLAYER_TOUCH_FWD_MAX       0.75f
@@ -71,6 +74,16 @@
    the toe must have swept through the ball (radius 0.11 + margin). Asserted by the
    self test as "the foot actually reaches the ball". */
 #define FS_PLAYER_TOUCH_CONTACT       0.16f   /* m, toe-to-ball for a push      */
+/* The swing itself. Offsets are measured from the ball along the player->ball line,
+   positive = behind the ball (toward the player), so the ankle travels
+   BACK -> CONTACT_OFF -> -FOLLOW: it winds up behind the ball, drives the toe through
+   the surface and follows through past it. */
+#define FS_PLAYER_TOUCH_STRIKE_PHASE  0.45f   /* swing phase at the moment of contact */
+#define FS_PLAYER_TOUCH_BACK          0.450f  /* m: ankle wind-up behind the ball */
+#define FS_PLAYER_TOUCH_CONTACT_OFF   0.280f  /* m: ankle behind the ball at contact */
+#define FS_PLAYER_TOUCH_FOLLOW        0.160f  /* m: ankle past the ball after the strike */
+#define FS_PLAYER_TOUCH_FOLLOW_LIFT   0.130f  /* m: foot lift on the follow-through */
+#define FS_PLAYER_TOUCH_CROUCH        0.050f  /* m: pelvis dip so the leg can reach */
 
 /* ---- kick / power gauge tuning (AGENTS.md 5.C.5) ---- */
 #define FS_PLAYER_KICK_CHARGE_MIN     0.08f   /* s hold -> power 0.0            */

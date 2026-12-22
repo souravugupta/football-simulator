@@ -112,10 +112,10 @@ static HMM_Vec3 fs_player_relative_target(const fs_player_t* p, HMM_Vec3 dir, fl
    Before this, the blend picked the nearest foot in the plane (ambiguous exactly
    when the feet pass each other) and inherited the ball's full lateral offset, so
    a ball to one side dragged the far leg across the body. */
-/* Recomputes the contact point from the ball as it is NOW. Called once when the touch
-   starts and then every frame while it runs: the ball keeps rolling while the foot
-   travels, so a target frozen at the tap left the toe short of the ball (or buried in
-   it) by the time it arrived. */
+/* Recomputes the contact target from the ball as it is NOW, at the current phase of
+   the swing. Called once when the touch starts and then every frame while it runs:
+   the ball keeps rolling while the foot travels, so a target frozen at the tap left
+   the toe short of the ball (or buried in it) by the time it arrived. */
 static void fs_player_aim_contact(fs_player_t* p) {
     const HMM_Vec3 ball_flat = HMM_V3(p->ball->pos.X, 0.0f, p->ball->pos.Z);
     const HMM_Vec3 player_flat = HMM_V3(p->ybot.position.X, 0.0f, p->ybot.position.Z);
@@ -132,27 +132,74 @@ static void fs_player_aim_contact(fs_player_t* p) {
                             : ClampF(lateral_c, -FS_PLAYER_TOUCH_LATERAL_MAX, -0.02f);
     const float fwd_clamped = ClampF(forward_c, FS_PLAYER_TOUCH_FWD_MIN,
                                      FS_PLAYER_TOUCH_FWD_MAX);
-    HMM_Vec3 point = HMM_AddV3(player_flat,
-                               HMM_AddV3(HMM_MulV3F(fwd, fwd_clamped),
-                                         HMM_MulV3F(left, lat_clamped)));
-    /* The foot turns to face the ball, so the ankle sits a toe-length plus both radii
-       back and the toe TIP kisses the ball surface. */
-    const HMM_Vec3 to_body = SafeNormV3(HMM_SubV3(player_flat, point));
-    const float back = 0.28f;   /* ankle behind the ball: toe tip meets it */
-    if (HMM_LenSqrV3(to_body) > 1e-8f) {
-        point = HMM_AddV3(point, HMM_MulV3F(to_body, back));
+    const HMM_Vec3 anchor = HMM_AddV3(player_flat,
+                                      HMM_AddV3(HMM_MulV3F(fwd, fwd_clamped),
+                                                HMM_MulV3F(left, lat_clamped)));
+    /* The foot turns to face the ball, so the swing runs along the ball direction and
+       the ankle sits a toe-length plus both radii back at the moment of contact: the
+       toe TIP kisses the ball surface. */
+    const HMM_Vec3 to_body = SafeNormV3(HMM_SubV3(player_flat, anchor));
+
+    /* the swing: wind the foot back, drive it through the ball, follow through */
+    const float ph = ClampF(1.0f - (p->touch_timer / FS_PLAYER_TOUCH_TIME), 0.0f, 1.0f);
+    const float strike = FS_PLAYER_TOUCH_STRIKE_PHASE;
+    float offset;   /* + = behind the ball (toward the player) */
+    float lift;
+    if (ph < 0.25f) {
+        /* wind up: the foot draws back off the ball */
+        const float u = SmoothStepF(ph / 0.25f);
+        offset = LerpF(FS_PLAYER_TOUCH_CONTACT_OFF, FS_PLAYER_TOUCH_BACK, u);
+        lift = 0.045f * sinf(FS_PI * (ph / 0.25f));
+    } else if (ph < strike) {
+        /* drive in: the foot comes down and through the ball */
+        const float u = SmoothStepF((ph - 0.25f) / (strike - 0.25f));
+        offset = LerpF(FS_PLAYER_TOUCH_BACK, FS_PLAYER_TOUCH_CONTACT_OFF, u);
+        lift = 0.045f * (1.0f - u);
+    } else {
+        /* follow through: the foot sweeps past the ball and lifts away */
+        const float u = SmoothStepF((ph - strike) / (1.0f - strike));
+        offset = LerpF(FS_PLAYER_TOUCH_CONTACT_OFF, -FS_PLAYER_TOUCH_FOLLOW, u);
+        lift = FS_PLAYER_TOUCH_FOLLOW_LIFT * u;
     }
-    /* keep clear of the other foot: with the target tracking a live ball it would
-       otherwise chase the ball into the space the other foot is passing through */
-    const HMM_Vec3 other_ankle = HMM_V3(p->ybot.ankle[1 - p->touch_foot].X, 0.0f,
-                                       p->ybot.ankle[1 - p->touch_foot].Z);
-    const HMM_Vec3 away = HMM_SubV3(point, other_ankle);
-    const float away_len = HMM_LenV3(away);
-    if ((away_len > 1e-4f) && (away_len < 0.18f)) {
-        point = HMM_AddV3(other_ankle, HMM_MulV3F(HMM_DivV3F(away, away_len), 0.18f));
+    HMM_Vec3 point = anchor;
+    if (HMM_LenSqrV3(to_body) > 1e-8f) {
+        point = HMM_AddV3(anchor, HMM_MulV3F(to_body, offset));
+    }
+    /* The swing runs along the ball direction, so it can carry the target sideways out
+       of this foot's lane. Clamp it back into the envelope first, so the clearance
+       below is the last thing that moves it. */
+    {
+        const HMM_Vec3 rel_pt = HMM_SubV3(point, player_flat);
+        const float lat_pt = (side > 0.0f)
+                           ? ClampF(HMM_DotV3(rel_pt, left), 0.02f,
+                                    FS_PLAYER_TOUCH_LATERAL_MAX)
+                           : ClampF(HMM_DotV3(rel_pt, left), -FS_PLAYER_TOUCH_LATERAL_MAX,
+                                    -0.02f);
+        const float fwd_pt = ClampF(HMM_DotV3(rel_pt, fwd), FS_PLAYER_TOUCH_FWD_MIN,
+                                    FS_PLAYER_TOUCH_FWD_MAX);
+        point = HMM_AddV3(player_flat, HMM_AddV3(HMM_MulV3F(fwd, fwd_pt),
+                                                 HMM_MulV3F(left, lat_pt)));
+    }
+    /* keep clear of the other foot. It has to be done along the FACING axis: the
+       lateral lane is already at its limit (a ball dead ahead pins the target to the
+       inner edge, right beside the other ankle), while the facing axis has over a
+       metre of room to give. */
+    {
+        const HMM_Vec3 other_ankle = HMM_V3(p->ybot.ankle[1 - p->touch_foot].X, 0.0f,
+                                           p->ybot.ankle[1 - p->touch_foot].Z);
+        const HMM_Vec3 rel_other = HMM_SubV3(point, other_ankle);
+        const float along = HMM_DotV3(rel_other, fwd);
+        const float across_sq = HMM_LenSqrV3(HMM_SubV3(rel_other, HMM_MulV3F(fwd, along)));
+        const float clear = 0.18f;
+        if ((along * along + across_sq) < (clear * clear)) {
+            const float need = sqrtf(fmaxf(clear * clear - across_sq, 0.0f));
+            const float slide = ((along >= 0.0f) ? need : -need) - along;
+            point = HMM_AddV3(point, HMM_MulV3F(fwd, slide));
+        }
     }
     p->touch_dir = HMM_MulV3F(to_body, -1.0f);   /* player -> ball */
-    p->touch_point = HMM_SubV3(HMM_V3(point.X, FS_YBOT_ANKLE_HEIGHT, point.Z), player_flat);
+    p->touch_point = HMM_SubV3(HMM_V3(point.X, FS_YBOT_ANKLE_HEIGHT + lift, point.Z),
+                               player_flat);
 }
 
 static void fs_player_begin_contact(fs_player_t* p) {
@@ -175,6 +222,17 @@ static void fs_player_begin_contact(fs_player_t* p) {
                                       p->ybot.feet[1].position.Z);
         p->touch_foot = (HMM_LenV3(HMM_SubV3(ball_flat, foot0)) <=
                          HMM_LenV3(HMM_SubV3(ball_flat, foot1))) ? 0 : 1;
+    }
+    /* 2) a foot that is mid-flight cannot start a swing without snapping across the
+       gap to the ball. When the ball is near the centreline the planted foot can
+       reach it just as well, so prefer that one. */
+    {
+        const fs_ybot_foot_t* sel = &p->ybot.feet[p->touch_foot];
+        const fs_ybot_foot_t* other = &p->ybot.feet[1 - p->touch_foot];
+        const bool sel_airborne = sel->swinging && (sel->swing_t < 0.80f);
+        if (sel_airborne && !other->swinging && (fabsf(lateral_c) < 0.20f)) {
+            p->touch_foot = 1 - p->touch_foot;
+        }
     }
     fs_player_aim_contact(p);   /* first evaluation of the contact point */
     p->touch_timer = FS_PLAYER_TOUCH_TIME;
@@ -742,25 +800,44 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
         ybot_cmd.kick_plant = kick_plant;
         ybot_cmd.kick_lean = player->kick_lean;
     }
-    /* ramp the blend in and out across the contact window so the foot eases onto
-       the ball instead of snapping to it */
+    /* The swing itself now animates the target (see fs_player_aim_contact), so the
+       blend only has to ease the window edges in and out: a trapezoid, not the old
+       sin pulse that put the foot on the ball for a couple of frames. */
     ybot_cmd.touch_weight = 0.0f;
     if (ybot_cmd.touch_active) {
         const float u = 1.0f - (player->touch_timer / FS_PLAYER_TOUCH_TIME);
-        ybot_cmd.touch_weight = sinf(FS_PI * ClampF(u, 0.0f, 1.0f));
+        const float edge = 0.22f;
+        ybot_cmd.touch_weight = ClampF(fminf(u, 1.0f - u) / edge, 0.0f, 1.0f);
+        /* dip the pelvis through the swing so the leg can actually reach a ball
+           half a metre ahead without the IK clamping the target short of it */
+        ybot_cmd.kick_crouch = fmaxf(ybot_cmd.kick_crouch,
+                                     FS_PLAYER_TOUCH_CROUCH * ybot_cmd.touch_weight);
     }
     player->close_control = cmd->close_control;
     ybot_update(&player->ybot, &ybot_cmd, dt, look_target);
 
     /* --- the deferred dribble impulse ---
        Applied after the pose has been solved, so the toe tested here is this
-       frame's. The ball is only moved when the toe is genuinely on it; otherwise
-       it is left alone and the stride's catch-up rule tries again next time (the
-       gap closes on its own because the untouched ball decelerates). */
-    if (player->tap_pending &&
-        (player->touch_timer <= (FS_PLAYER_TOUCH_TIME * 0.5f))) {
-        fs_player_dribble_tap(player, cmd);
-        player->tap_pending = false;
+       frame's. The ball is only moved when the toe is genuinely on it: FS_PLAYER_TOUCH_CONTACT
+       is the reach the swing has to achieve, and a swing that falls short leaves the
+       ball alone rather than pushing thin air. The stride's catch-up rule then retries
+       (the gap closes on its own because the untouched ball decelerates). */
+    if (player->tap_pending) {
+        const float strike_timer =
+            FS_PLAYER_TOUCH_TIME * (1.0f - FS_PLAYER_TOUCH_STRIKE_PHASE);
+        const int f = player->touch_foot;
+        const HMM_Vec3 toe = HMM_V3(player->ybot.toe[f].X, 0.0f, player->ybot.toe[f].Z);
+        const HMM_Vec3 b = HMM_V3(player->ball->pos.X, 0.0f, player->ball->pos.Z);
+        const float d = HMM_LenV3(HMM_SubV3(toe, b));
+        if (d <= FS_PLAYER_TOUCH_CONTACT) {
+            /* the toe is on the ball: this is the touch */
+            fs_player_dribble_tap(player, cmd);
+            player->tap_pending = false;
+        } else if (player->touch_timer <= strike_timer) {
+            /* the swing reached the strike without the toe arriving (the ball rolled
+               away, or the target was clamped short of it): no push this stride */
+            player->tap_pending = false;
+        }
     }
 }
 
@@ -1378,14 +1455,20 @@ int player_ctrl_selftest(void) {
                      "the contact target stays inside the foot's own envelope");
     }
 
-    /* 16) the ball is only pushed while the foot is on it: in every contact window
-           the toe must actually reach the ball (previously the impulse fired ~0.1 s
-           before the foot arrived, so the ball moved with visible air in between) */
+    /* 16) the ball is only pushed while the foot is on it, and the swing is a real leg
+           swing. Two things have to hold, and the old guard only tested the first as a
+           MINIMUM, which a foot flashing past the ball for two frames passed:
+             - at the push itself the toe is on the ball (not just at some point)
+             - the toe stays near the ball for most of the swing, so the touch is
+               visible rather than a snap                                              */
     {
         const fs_ball_params_t kparams = physics_ball_default_params();
         float min_toe = 1e9f;
+        float max_toe_push = 0.0f;
         int pushes = 0;
         int touch_windows = 0;
+        int touch_frames = 0;
+        int on_ball_frames = 0;
         for (int scenario = 0; scenario < 2; scenario++) {
             physics_ball_reset(&ball, HMM_V3(0.30f, FS_BALL_RADIUS, 0.0f));
             player_init(&player, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f, &ball);
@@ -1395,15 +1478,21 @@ int player_ctrl_selftest(void) {
             for (int i = 0; i < 480; i++) {
                 const HMM_Vec3 v_before = ball.vel;
                 player_update(&player, &cmd, dt, ball.pos);
+                const int f = player.touch_foot;
+                const HMM_Vec3 toe = HMM_V3(player.ybot.toe[f].X, 0.0f,
+                                            player.ybot.toe[f].Z);
+                const HMM_Vec3 b = HMM_V3(ball.pos.X, 0.0f, ball.pos.Z);
+                const float d = HMM_LenV3(HMM_SubV3(toe, b));
                 if (HMM_LenV3(HMM_SubV3(ball.vel, v_before)) > 0.30f) {
                     pushes++;
+                    max_toe_push = fmaxf(max_toe_push, d);
                 }
                 if (player.touch_timer > 0.0f) {
-                    const int f = player.touch_foot;
-                    const HMM_Vec3 toe = HMM_V3(player.ybot.toe[f].X, 0.0f,
-                                                player.ybot.toe[f].Z);
-                    const HMM_Vec3 b = HMM_V3(ball.pos.X, 0.0f, ball.pos.Z);
-                    min_toe = fminf(min_toe, HMM_LenV3(HMM_SubV3(toe, b)));
+                    min_toe = fminf(min_toe, d);
+                    touch_frames++;
+                    if (d <= 0.20f) {
+                        on_ball_frames++;
+                    }
                     if (player.touch_timer > (FS_PLAYER_TOUCH_TIME - dt)) {
                         touch_windows++;
                     }
@@ -1411,14 +1500,22 @@ int player_ctrl_selftest(void) {
                 physics_ball_step(&ball, &kparams, dt);
             }
         }
+        const float duty = (touch_frames > 0)
+                         ? (100.0f * (float)on_ball_frames / (float)touch_frames) : 0.0f;
         snprintf(detail, sizeof(detail),
                  "dribble contact: %d pushes, %d touch windows, closest toe-to-ball "
-                 "during contact %.3f m (ball radius %.2f)",
-                 pushes, touch_windows, (double)min_toe, (double)FS_BALL_RADIUS);
+                 "%.3f m, worst at a push %.3f m (limit %.2f), toe near the ball %.0f%% "
+                 "of the swing",
+                 pushes, touch_windows, (double)min_toe, (double)max_toe_push,
+                 (double)FS_PLAYER_TOUCH_CONTACT, (double)duty);
         printf("     %s\n", detail);
         player_check(&ctx, pushes >= 4, "the dribble keeps pushing the ball");
         player_check(&ctx, min_toe < FS_PLAYER_TOUCH_CONTACT,
                      "the foot actually reaches the ball in every contact window");
+        player_check(&ctx, max_toe_push <= (FS_PLAYER_TOUCH_CONTACT + 1e-3f),
+                     "no push lands with the toe off the ball");
+        player_check(&ctx, duty >= 55.0f,
+                     "the toe stays on the ball through the swing (visible contact)");
     }
 
     /* 17) kicking uses the leg on the ball's side, and that leg never crosses the
