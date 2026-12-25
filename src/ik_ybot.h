@@ -140,6 +140,16 @@ typedef struct fs_ybot_cmd_t {
     HMM_Vec3 touch_dir;         /* player -> ball at the contact (the foot turns) */
     float touch_weight;         /* 0..1 blend amount */
 
+    /* Trap cushion (Milestone 4, first touch). The receiving foot reaches out along
+       `cushion_dir` toward the incoming ball before it arrives and gives way as it
+       absorbs the impact: `cushion_reach` is the desired extension in metres
+       (+ out toward the ball, - recoil away from it) and the solver spring-damps the
+       actual offset toward it, so the give is a spring, not a snap. */
+    bool cushion_active;
+    int cushion_foot;           /* 0 = left, 1 = right */
+    HMM_Vec3 cushion_dir;       /* world, unit: player -> ball */
+    float cushion_reach;        /* m, desired extension (+ out, - recoil) */
+
     /* Optional kick pose override (Milestone 5). While `kick_active`, the
        kicking foot is placed at `kick_point` (sweeping through the ball during a
        strike), the other foot plants at `kick_plant` beside the ball, and the
@@ -194,6 +204,14 @@ typedef struct fs_ybot_t {
     HMM_Vec3 touch_dir;
     HMM_Vec3 foot_dir[2];       /* solved foot direction (turns toward the ball) */
     float touch_weight;
+
+    /* trap cushion (first touch), copied from the command each step */
+    bool cushion_active;
+    int cushion_foot;
+    HMM_Vec3 cushion_dir;
+    float cushion_reach;        /* m, target extension this step */
+    float cushion;              /* m, smoothed extension (the spring state) */
+    float cushion_vel;
 
     /* kick pose override (Milestone 5), copied from the command each step */
     bool kick_active;

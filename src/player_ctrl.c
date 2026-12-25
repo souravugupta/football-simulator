@@ -290,6 +290,24 @@ static void fs_player_knock_on(fs_player_t* p, const fs_player_cmd_t* cmd) {
    velocity in place: R2 dead-stop absorbs ~85% of the incoming kinetic energy,
    the standard touch cushions to FS_PLAYER_TOUCH_CUSHION and redirects the ball
    along the left stick. */
+/* Starts the trap cushion recoil: the receiving foot has met the ball, so it now
+   gives way along the incoming direction, in proportion to the incoming energy. The
+   IK spring-damps the give (fs_ybot_blend_contact), so the foot absorbs rather than
+   snaps back. */
+static void fs_player_begin_cushion(fs_player_t* p, float speed) {
+    if (!p->cushion_active) {
+        const HMM_Vec3 to_ball_c = fs_player_to_ball_flat(p);
+        const HMM_Vec3 fwd_c = p->ybot.facing_dir;
+        const HMM_Vec3 left_c = HMM_V3(-fwd_c.Z, 0.0f, fwd_c.X);
+        p->cushion_foot = (HMM_DotV3(to_ball_c, left_c) > 0.0f) ? 0 : 1;
+        p->cushion_dir = SafeNormV3(to_ball_c);
+        p->cushion_active = true;
+    }
+    p->cushion_timer = FS_PLAYER_CUSHION_TIME;
+    p->cushion_reach = -FS_PLAYER_CUSHION_RECOIL *
+                       ClampF(speed / FS_PLAYER_CUSHION_SPEED_REF, 0.0f, 1.0f);
+}
+
 static void fs_player_first_touch(fs_player_t* p, const fs_player_cmd_t* cmd) {
     const HMM_Vec3 vel = p->ball->vel;
     const float speed = HMM_LenV3(vel);
@@ -307,6 +325,7 @@ static void fs_player_first_touch(fs_player_t* p, const fs_player_cmd_t* cmd) {
         p->ball->vel = cushioned;
         p->ball->omega = HMM_MulV3F(p->ball->omega, 0.3f);
         p->aerial_controls++;
+        fs_player_begin_cushion(p, speed * 0.5f);
         fs_player_begin_contact(p);
         p->tap_pending = false;
         p->trapping = true;
@@ -336,6 +355,7 @@ static void fs_player_first_touch(fs_player_t* p, const fs_player_cmd_t* cmd) {
         target = HMM_MulV3F(aiming ? stick : incoming, cushioned);
     }
     fs_player_set_roll(p, target);
+    fs_player_begin_cushion(p, speed);
     fs_player_begin_contact(p);
     p->tap_pending = false;      /* a first touch supersedes a pending dribble tap */
     p->trapping = true;
@@ -559,6 +579,8 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
     }
     player->r1_press_timer += dt;
     player->aim_fade = fmaxf(0.0f, player->aim_fade - dt);
+    player->cushion_timer = fmaxf(0.0f, player->cushion_timer - dt);
+    player->chop_cooldown = fmaxf(0.0f, player->chop_cooldown - dt);
 
     /* --- kick charging, power gauge and the kick animation (Milestone 5) ---
        Holding any kick button fills the gauge over 0.08..0.75 s. The azimuth is
@@ -686,6 +708,48 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
         player->knock_on_pending = false;
     }
 
+    /* --- L2 chop: cut the ball 45-90 degrees off the facing ---
+       L2 alone (no kick button) is the chop. The cut is never straight ahead: if the
+       stick points roughly forward the ball is cut across the body instead, to the
+       side the stick leans, and the player counter-leans into it off the planted
+       foot (the pivot). */
+    const bool chop_edge = cmd->loft_modifier && !player->prev_loft_modifier;
+    player->prev_loft_modifier = cmd->loft_modifier;
+    if (chop_edge && (fs_player_kick_button(cmd) == FS_KICK_NONE) &&
+        (player->charge_kind == FS_KICK_NONE) && (player->chop_cooldown <= 0.0f) &&
+        (ball_dist < FS_PLAYER_CONTROL_RADIUS)) {
+        const HMM_Vec3 fwd_v = player->ybot.facing_dir;
+        const HMM_Vec3 left_v = HMM_V3(-fwd_v.Z, 0.0f, fwd_v.X);
+        HMM_Vec3 stick_v = HMM_V3(cmd->move_x, 0.0f, cmd->move_y);
+        HMM_Vec3 cut;
+        if (HMM_LenSqrV3(stick_v) > 1e-8f) {
+            cut = SafeNormV3(stick_v);
+            /* too straight to be a cut? take it across the body instead */
+            if (HMM_DotV3(cut, fwd_v) > cosf(FS_PLAYER_CHOP_MIN_ANGLE)) {
+                const float side = (HMM_DotV3(cut, left_v) >= 0.0f) ? 1.0f : -1.0f;
+                cut = HMM_MulV3F(left_v, side);
+            }
+        } else {
+            /* no stick: cut to the side the body is already leaning into */
+            const float side = (player->ybot.lean_roll >= 0.0f) ? 1.0f : -1.0f;
+            cut = HMM_MulV3F(left_v, side);
+        }
+        fs_player_set_roll(player, fs_player_relative_target(player, cut,
+                             fs_player_speed_for_dist(FS_PLAYER_CHOP_DIST)));
+        fs_player_begin_contact(player);
+        player->tap_pending = false;
+        player->chop_cooldown = FS_PLAYER_CHOP_COOLDOWN;
+        player->chop_timer = FS_PLAYER_CHOP_TIME;
+        /* counter-lean away from the cut: the pivot off the planted foot */
+        player->kick_lean = (HMM_DotV3(cut, left_v) >= 0.0f) ? -FS_PLAYER_CHOP_LEAN
+                                                            : FS_PLAYER_CHOP_LEAN;
+    }
+    /* the pivot lean relaxes once the cut is done (never during a kick) */
+    if ((player->chop_timer > 0.0f) && !kicking) {
+        player->chop_timer -= dt;
+        player->kick_lean *= expf(-dt / 0.10f);
+    }
+
     /* --- first touch / trap ---
        A ball is only *incoming* when it has just entered the player's reach and
        is closing on him relative to his own motion. Both conditions matter: the
@@ -704,6 +768,29 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
         fs_player_first_touch(player, cmd);
     }
     player->ball_in_reach = ball_in_reach;
+
+    /* --- trap cushion: reach for an incoming ball, then give way at contact ---
+       While a fast ball is closing in (outside the trap reach, so it has not arrived
+       yet) the receiving foot reaches out to meet it. The impact itself sets the
+       recoil in fs_player_first_touch, and the IK spring-damps the give. */
+    if (player->cushion_timer <= 0.0f) {
+        const bool approaching = ball_incoming && (relative_closing > FS_PLAYER_TRAP_CLOSING_MIN) &&
+                                 (ball_dist > FS_PLAYER_TRAP_REACH) &&
+                                 (ball_dist < FS_PLAYER_CUSHION_REACH) &&
+                                 !player->trapping && !kicking;
+        if (approaching) {
+            const HMM_Vec3 to_ball_c = fs_player_to_ball_flat(player);
+            const HMM_Vec3 fwd_c = player->ybot.facing_dir;
+            const HMM_Vec3 left_c = HMM_V3(-fwd_c.Z, 0.0f, fwd_c.X);
+            player->cushion_active = true;
+            player->cushion_foot = (HMM_DotV3(to_ball_c, left_c) > 0.0f) ? 0 : 1;
+            player->cushion_dir = SafeNormV3(to_ball_c);
+            player->cushion_reach = FS_PLAYER_CUSHION_OUT;
+        } else {
+            player->cushion_active = false;
+            player->cushion_reach = 0.0f;
+        }
+    }
 
     /* --- dribble tap on footfall ---
        Taps are stride-synced (one per footfall), which is what makes the ball
@@ -733,7 +820,12 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
            middle of that window (below), so the ball is never pushed a tenth of a
            second before the foot visibly arrives at it. */
         fs_player_begin_contact(player);
-        player->dribble_cooldown = FS_PLAYER_DRIBBLE_COOLDOWN;
+        /* Two strides between normal touches at steady pace, one stride when the ball
+           is on the short R2 leash - but while the player is still accelerating the
+           ball cannot wait two strides without leaving the control radius, so the
+           stride cadence is used there too. */
+        player->dribble_cooldown = (cmd->close_control || (player->ybot.speed < 3.5f))
+                                 ? FS_PLAYER_CLOSE_COOLDOWN : FS_PLAYER_DRIBBLE_COOLDOWN;
         if (player->touch_timer > 0.0f) {
             player->tap_pending = true;
         }
@@ -777,6 +869,10 @@ void player_update(fs_player_t* player, const fs_player_cmd_t* cmd, float dt,
     ybot_cmd.touch_foot = player->touch_foot;
     ybot_cmd.touch_point = HMM_AddV3(player->ybot.position, player->touch_point);
     ybot_cmd.touch_dir = player->touch_dir;
+    ybot_cmd.cushion_active = player->cushion_active;
+    ybot_cmd.cushion_foot = player->cushion_foot;
+    ybot_cmd.cushion_dir = player->cushion_dir;
+    ybot_cmd.cushion_reach = player->cushion_reach;
     /* kick pose override: the striking foot sweeps through the ball while the
        other foot plants beside it */
     ybot_cmd.kick_active = false;
@@ -1707,6 +1803,61 @@ int player_ctrl_selftest(void) {
         cc.close_control = true;   /* R1 + R2 */
         player_update(&cp, &cc, cdt, cb.pos);
         player_check(&ctx, cp.super_cancels == 1, "R1+R2 super-cancels a shot charge");
+    }
+
+    /* 22) L2 chop: the ball is cut 45-90 degrees off the facing in one motion */
+    {
+        fs_ball_t cb;
+        fs_player_t cp;
+        fs_player_cmd_t cc;
+        const float cdt = 1.0f / 120.0f;
+        physics_ball_reset(&cb, HMM_V3(0.45f, FS_BALL_RADIUS, 0.0f));
+        cb.at_rest = false;
+        player_init(&cp, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f, &cb);
+        memset(&cc, 0, sizeof(cc));
+        cc.move_y = 1.0f;            /* the cut goes across: 90 degrees off the facing */
+        cc.loft_modifier = true;     /* L2, no kick button */
+        player_update(&cp, &cc, cdt, cb.pos);
+        const HMM_Vec3 v = cb.vel;
+        const float ang = RadToDeg(acosf(ClampF(v.X / (HMM_LenV3(v) + 1e-5f), -1.0f, 1.0f)));
+        snprintf(detail, sizeof(detail),
+                 "L2 chop: ball cut %.1f deg off the facing at %.1f m/s",
+                 (double)ang, (double)HMM_LenV3(v));
+        printf("     %s\n", detail);
+        player_check(&ctx, (ang >= 44.0f) && (ang <= 90.5f),
+                     "L2 cuts the ball 45-90 degrees off the facing");
+        player_check(&ctx, cp.chop_timer > 0.0f, "the chop drives a planted-foot pivot lean");
+    }
+
+    /* 23) trap cushion: the receiving foot reaches for an incoming ball, then gives
+           way under the impact (spring-damped in the IK) */
+    {
+        fs_ball_t cb;
+        fs_player_t cp;
+        fs_player_cmd_t cc;
+        const fs_ball_params_t ckp = physics_ball_default_params();
+        const float cdt = 1.0f / 120.0f;
+        physics_ball_reset(&cb, HMM_V3(3.0f, FS_BALL_RADIUS, 0.0f));
+        cb.at_rest = false;
+        cb.vel = HMM_V3(-8.0f, 0.0f, 0.0f);   /* driven straight at the player */
+        player_init(&cp, HMM_V3(0.0f, 0.0f, 0.0f), 0.0f, &cb);
+        memset(&cc, 0, sizeof(cc));
+        float reach_max = 0.0f;
+        float recoil_min = 0.0f;
+        for (int i = 0; i < 120; i++) {
+            player_update(&cp, &cc, cdt, cb.pos);
+            reach_max = fmaxf(reach_max, cp.ybot.cushion);
+            recoil_min = fminf(recoil_min, cp.ybot.cushion);
+            physics_ball_step(&cb, &ckp, cdt);
+        }
+        snprintf(detail, sizeof(detail),
+                 "trap cushion: foot reached %.3f m out, gave %.3f m back",
+                 (double)reach_max, (double)-recoil_min);
+        printf("     %s\n", detail);
+        player_check(&ctx, reach_max > 0.05f,
+                     "the receiving foot reaches out for an incoming ball");
+        player_check(&ctx, recoil_min < -0.05f,
+                     "the receiving foot gives way under the impact");
     }
     printf("    %d checks, %d failures\n", ctx.checks, ctx.failures);
     return ctx.failures;

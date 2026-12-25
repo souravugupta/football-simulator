@@ -31,14 +31,27 @@
 #define FS_PLAYER_CONTROL_RADIUS      0.85f   /* m: ball is "at the feet" */
 #define FS_PLAYER_DRIBBLE_LAG_GRACE    1.5f    /* s: how long the ball still counts as
                                                    ours for the pace easing         */
-#define FS_PLAYER_DRIBBLE_GAP         0.28f   /* m: dribble setpoint ahead of the player */
-#define FS_PLAYER_CLOSE_GAP           0.22f   /* m: shorter R2 close-control setpoint */
-#define FS_PLAYER_DRIBBLE_CYCLE       0.36f   /* s: nominal stride period the tap corrects over */
-#define FS_PLAYER_DRIBBLE_COOLDOWN    0.30f   /* s: min time between taps (>= the swing,
-                                                 so a touch is never cut off mid-swing) */
+/* Touches are stride-synced (AGENTS.md 5.C.2/5.C.3): a normal dribble takes a medium
+   touch every TWO strides, pushing the ball ~0.5-0.7 m ahead, while R2 close control
+   takes a micro-touch every stride and keeps it ~0.35 m ahead. The cooldowns are the
+   stride periods in question and are never shorter than one swing. */
+#define FS_PLAYER_DRIBBLE_GAP         0.50f   /* m: dribble setpoint ahead of the player */
+#define FS_PLAYER_CLOSE_GAP           0.35f   /* m: shorter R2 close-control setpoint */
+#define FS_PLAYER_DRIBBLE_CYCLE       0.62f   /* s: two strides the tap corrects over */
+#define FS_PLAYER_DRIBBLE_COOLDOWN    0.62f   /* s: min time between normal taps (2 strides) */
+#define FS_PLAYER_CLOSE_COOLDOWN      0.30f   /* s: min time between R2 micro-touches (1 stride) */
 #define FS_PLAYER_KNOCK_ON_DIST       3.25f   /* m: knock-on kick distance   */
 #define FS_PLAYER_KNOCK_ON_MIN_DIST   2.50f   /* m: minimum knock-on distance */
 #define FS_PLAYER_KNOCK_ON_MAX_DIST   4.00f   /* m: maximum knock-on distance */
+
+/* L2 chop (AGENTS.md 5.C): a sharp cut into the space beside a defender. L2 with a
+   stick direction, no kick button held: the ball is cut 45-90 degrees off the facing
+   and the player pivots on the planted foot (counter-lean) into the cut. */
+#define FS_PLAYER_CHOP_DIST           1.60f   /* m the ball is cut into            */
+#define FS_PLAYER_CHOP_COOLDOWN       0.50f   /* s between cuts                    */
+#define FS_PLAYER_CHOP_MIN_ANGLE      0.785f  /* rad: a cut is >= 45 deg off facing */
+#define FS_PLAYER_CHOP_LEAN           0.20f   /* rad: counter-lean into the cut    */
+#define FS_PLAYER_CHOP_TIME           0.30f   /* s the pivot lean lasts            */
 #define FS_PLAYER_KNOCK_ON_WINDOW     0.35f   /* s: double-tap R1 window     */
 #define FS_PLAYER_TRAP_REACH          1.10f   /* m: can trap balls this close */
 #define FS_PLAYER_TRAP_SPEED_MIN      3.00f   /* m/s: ball must be this fast */
@@ -53,6 +66,14 @@
 #define FS_PLAYER_TRAP_CLOSING_MIN    2.50f   /* m/s closing speed */
 #define FS_PLAYER_TRAP_ENERGY_KEEP    0.15f   /* R2 trap keeps 15% (~85% kill) */
 #define FS_PLAYER_TOUCH_CUSHION       0.70f   /* standard touch keeps 70%   */
+/* Trap cushion: the receiving foot reaches OUT toward an incoming ball once it is
+   inside the reach radius, then gives way (recoils) under the impact in proportion to
+   the incoming energy. The IK solves the offset as a critically damped spring. */
+#define FS_PLAYER_CUSHION_REACH       2.40f   /* m: start reaching inside this  */
+#define FS_PLAYER_CUSHION_OUT         0.18f   /* m: how far the foot reaches out */
+#define FS_PLAYER_CUSHION_RECOIL      0.30f   /* m: recoil at a full-power pass  */
+#define FS_PLAYER_CUSHION_SPEED_REF   14.0f   /* m/s: speed that gives full recoil */
+#define FS_PLAYER_CUSHION_TIME        0.30f   /* s: how long the give lasts      */
 /* Duration of the procedural foot-to-ball touch (s). This is a real leg swing, not a
    pose blend: the old 0.12 s window drove the ankle from wherever the gait had it
    onto the ball and straight back out, so the toe was on the ball for as little as
@@ -92,7 +113,7 @@
 #define FS_PLAYER_KICK_STRIKE_PHASE   0.45f   /* animation phase at first contact */
 #define FS_PLAYER_KICK_RADIUS         1.25f   /* m: the ball must be this close  */
 #define FS_PLAYER_AIM_DEADZONE        0.30f   /* right stick dead-zone for manual aim */
-#define FS_PLAYER_KICK_REACH          0.60f   /* m: ... and this close to the chosen
+#define FS_PLAYER_KICK_REACH          0.75f   /* m: ... and this close to the chosen
                                                  foot's own hip, or no kick is
                                                  attempted at all (no crossed leg) */
 #define FS_PLAYER_VOLLEY_MAX_HEIGHT   1.60f   /* m: above this the ball is not struck */
@@ -105,7 +126,7 @@
    ball and the kicking leg can sweep through it without the IK clamping either
    at full reach (a standing figure is already at ~99% of its leg reach). */
 #define FS_PLAYER_KICK_CROUCH         0.090f  /* m: pelvis drop during a kick */
-#define FS_PLAYER_PLANT_LATERAL       0.260f  /* m: plant foot beside the body */
+#define FS_PLAYER_PLANT_LATERAL       0.320f  /* m: plant foot beside the ball */
 #define FS_PLAYER_PLANT_FORWARD       0.180f  /* m: plant foot ahead of the body */
 #define FS_PLAYER_KICK_BACK           0.500f  /* m: wind-up reach behind the ball */
 #define FS_PLAYER_KICK_CONTACT        0.150f  /* m: ankle offset at contact    */
@@ -191,6 +212,19 @@ typedef struct fs_player_t {
     float       trap_timer;       /* s remaining in the trap */
     HMM_Vec3    trap_target;      /* where the ball should settle */
     bool        ball_in_reach;    /* was the ball inside the trap reach last step */
+
+    /* trap cushion (first touch): the receiving foot reaches for the incoming ball
+       and gives way under the impact, proportional to the incoming energy */
+    bool        cushion_active;
+    int         cushion_foot;     /* 0 = left, 1 = right */
+    HMM_Vec3    cushion_dir;      /* world unit: player -> ball */
+    float       cushion_reach;    /* m, desired extension (+ out, - recoil) */
+    float       cushion_timer;    /* s remaining in the recoil */
+
+    /* L2 chop */
+    bool        prev_loft_modifier;
+    float       chop_cooldown;    /* s until the next cut is allowed */
+    float       chop_timer;       /* s remaining of the pivot lean   */
 
     /* foot-to-ball contact blend (drives the kicking foot onto the ball) */
     int         touch_foot;       /* 0 = left, 1 = right */

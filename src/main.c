@@ -47,6 +47,14 @@
    what gives the camera its weight. `L1` (recentring behind the player) arrives
    with src/input_macos.m in Milestone 3 -- until then `R` performs the reset.
    ------------------------------------------------------------------------------- */
+/* Framing weights: the ball carries the frame (70%) and the player the rest (30%),
+   with velocity lead on both so the view opens up ahead of a run. The ball's pull is
+   capped in metres so a struck ball leaving the player cannot drag him out of shot. */
+#define FS_CAM_BALL_WEIGHT      0.70f
+#define FS_CAM_BALL_LEAD        0.16f
+#define FS_CAM_PLAYER_LEAD      0.22f
+#define FS_CAM_BALL_PULL_MAX    4.0f
+
 typedef struct fs_camera_t {
     HMM_Vec3 focus;         /* framing target on the pitch (input driven) */
     float yaw;              /* orbit around the focus; 0 = standing on +Z */
@@ -390,7 +398,7 @@ static void app_queue_kick_feedback(const fs_player_t* p) {
     if (!charging && (fade <= 0.0f)) {
         return;
     }
-    const HMM_Vec3 feet = HMM_AddV3(p->ybot.position, HMM_V3(0.0f, 0.02f, 0.0f));
+    const HMM_Vec3 feet = HMM_AddV3(p->ybot.position, HMM_V3(0.0f, 0.01f, 0.0f));
     const HMM_Vec3 aim = p->aim;
     const float alpha = charging ? 1.0f : fade;
 
@@ -511,11 +519,23 @@ static void app_update(float dt) {
         cam->yaw += delta * (1.0f - expf(-dt / 0.65f));
     }
 
-    /* the broadcast camera frames the player, with a little velocity lead so the
-       view opens up ahead of a run */
-    const HMM_Vec3 framing = HMM_AddV3(HMM_AddV3(g_app.player.ybot.position, HMM_V3(0.0f, 1.05f, 0.0f)),
-                                       HMM_MulV3F(g_app.player.ybot.velocity, 0.22f));
-    cam->focus = framing;
+    /* PES Wide / Broadcast framing: the ball carries the frame (70%) and the player
+       holds the near third (30%), each with a little velocity lead so the view opens
+       up ahead of a run. The ball's pull is capped, so a struck ball that leaves the
+       player does not drag him out of shot. */
+    const HMM_Vec3 ball_focus = HMM_AddV3(g_app.ball.pos,
+                                          HMM_MulV3F(g_app.ball.vel, FS_CAM_BALL_LEAD));
+    const HMM_Vec3 player_focus =
+        HMM_AddV3(HMM_AddV3(g_app.player.ybot.position,
+                            HMM_MulV3F(g_app.player.ybot.velocity, FS_CAM_PLAYER_LEAD)),
+                  HMM_V3(0.0f, 1.05f, 0.0f));
+    HMM_Vec3 pull = HMM_MulV3F(HMM_SubV3(ball_focus, player_focus), FS_CAM_BALL_WEIGHT);
+    pull.Y = 0.0f;
+    const float pull_len = HMM_LenV3(pull);
+    if (pull_len > FS_CAM_BALL_PULL_MAX) {
+        pull = HMM_MulV3F(pull, FS_CAM_BALL_PULL_MAX / pull_len);
+    }
+    cam->focus = HMM_AddV3(player_focus, pull);
 
     /* orbit, tilt and zoom */
     const float orbit_speed = 1.1f * dt;

@@ -315,23 +315,29 @@ static void fs_ybot_limit_foothold(fs_ybot_t* bot, fs_ybot_foot_t* foot,
 */
 static void fs_ybot_blend_contact(fs_ybot_t* bot, int i) {
     bot->foot_target[i] = bot->feet[i].position;   /* start from the gait target */
-    if (!bot->touch_active || (i != bot->touch_foot) || (bot->touch_weight <= 0.0f)) {
-        return;
-    }
-    const float w = ClampF(bot->touch_weight, 0.0f, 1.0f);
-    HMM_Vec3 target = bot->foot_target[i];
-    target.X = LerpF(target.X, bot->touch_point.X, w);
-    target.Y = LerpF(target.Y, bot->touch_point.Y, w);
-    target.Z = LerpF(target.Z, bot->touch_point.Z, w);
+    if (bot->touch_active && (i == bot->touch_foot) && (bot->touch_weight > 0.0f)) {
+        const float w = ClampF(bot->touch_weight, 0.0f, 1.0f);
+        HMM_Vec3 target = bot->foot_target[i];
+        target.X = LerpF(target.X, bot->touch_point.X, w);
+        target.Y = LerpF(target.Y, bot->touch_point.Y, w);
+        target.Z = LerpF(target.Z, bot->touch_point.Z, w);
 
-    /* keep the ankle on its own side of the body centreline */
-    const HMM_Vec3 left = fs_left_from_yaw(bot->facing_yaw);
-    const float side = (i == 0) ? 1.0f : -1.0f;
-    const float lateral = HMM_DotV3(HMM_SubV3(target, bot->position), left);
-    if ((lateral * side) < 0.0f) {
-        target = HMM_SubV3(target, HMM_MulV3F(left, lateral));   /* project back to the line */
+        /* keep the ankle on its own side of the body centreline */
+        const HMM_Vec3 left = fs_left_from_yaw(bot->facing_yaw);
+        const float side = (i == 0) ? 1.0f : -1.0f;
+        const float lateral = HMM_DotV3(HMM_SubV3(target, bot->position), left);
+        if ((lateral * side) < 0.0f) {
+            target = HMM_SubV3(target, HMM_MulV3F(left, lateral));   /* project back to the line */
+        }
+        bot->foot_target[i] = target;
     }
-    bot->foot_target[i] = target;
+    /* Trap cushion (first touch): the receiving foot reaches toward the incoming ball
+       and gives way under it. The offset is the spring state `cushion`, which the
+       solver smooth-damps toward cushion_reach every step, so the give has weight. */
+    if (bot->cushion_active && (i == bot->cushion_foot)) {
+        bot->foot_target[i] = HMM_AddV3(bot->foot_target[i],
+                                        HMM_MulV3F(bot->cushion_dir, bot->cushion));
+    }
 }
 
 /*
@@ -737,6 +743,14 @@ void ybot_update(fs_ybot_t* bot, const fs_ybot_cmd_t* cmd, float dt, HMM_Vec3 lo
     bot->touch_point = cmd->touch_point;
     bot->touch_dir = cmd->touch_dir;
     bot->touch_weight = cmd->touch_weight;
+    /* trap cushion (first touch): the extension is a critically damped spring toward
+       the requested reach, so the foot eases out to the ball and gives way under it */
+    bot->cushion_active = cmd->cushion_active;
+    bot->cushion_foot = cmd->cushion_foot;
+    bot->cushion_dir = cmd->cushion_dir;
+    bot->cushion_reach = cmd->cushion_reach;
+    bot->cushion = SmoothDampF(bot->cushion, bot->cushion_active ? cmd->cushion_reach : 0.0f,
+                               &bot->cushion_vel, 0.050f, dt);
     /* kick pose override (Milestone 5); read by the gait and the torso solve */
     bot->kick_active = cmd->kick_active;
     bot->kick_foot = cmd->kick_foot;
